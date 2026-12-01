@@ -30,16 +30,11 @@
   <img src="docs/Sender.jpg" width="48%" alt="ESP8266 Key-Switch Wireless Sender" />
 </p>
 
-<div align="center">
-
 ### Demo Video
-[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Watch%20Demo%20Video-FF0000?style=for-the-badge&logo=youtube)](https://www.youtube.com/shorts/Dwcu6_AF_p4)
 
-<a href="https://www.youtube.com/shorts/Dwcu6_AF_p4">
-  <img src="https://img.youtube.com/vi/Dwcu6_AF_p4/hqdefault.jpg" width="360" alt="RePOS Ecosystem Demo Video" />
-</a>
+https://github.com/user-attachments/assets/2dea6923-a362-48e8-bbd1-1ba16b483eea
 
-</div>
+[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Watch%20in%20HD%20(Shorts)-FF0000?style=for-the-badge&logo=youtube)](https://www.youtube.com/shorts/Dwcu6_AF_p4)
 ---
 
 ## Concept & Evolution
@@ -69,7 +64,7 @@
 flowchart LR
     SND["ESP8266 Sender<br/>Key-Switch + Light Sleep"]
     PC["Windows PC (RePOS V3 App)<br/>LHM 0.9.6 + RTSS Bridge (:5055)"]
-    RX["ESP32 Receiver (.115)<br/>24/7 Core + BMP280 + 16x2 LCD + Relay"]
+    RX["ESP32 Receiver<br/>24/7 Core + BMP280 + 16x2 LCD + Relay"]
     MON["ESP32 Touch Monitor (.116)<br/>3.5-inch ST7796 + GT911 + 5V UPS"]
     WEB["Web SCADA Dashboard<br/>Browser (LAN Auth)"]
 
@@ -219,10 +214,6 @@ Before building or deploying **RePOS** on your own PC, carefully read the checkl
 - [x] **V1:** ESP32 24/7 Receiver, Web SCADA Dashboard, ESP8266 Key-Switch Sender
 - [x] **V2:** Portable 3.5" ST7796 + GT911 Touch Monitor + RTSS FPS + UPS Telemetry
 - [x] **V3:** Native Windows Telemetry Hub App & Automated `.exe` Installer
-- [ ] Fix & finalize `MCU_BOX` enclosure STL/STEP files + add Monitor 3D-printed case
-- [ ] Store 4-week historical telemetry data & plot charts by minute / hour / day / week
-- [ ] Evaluate MQTT transport option alongside HTTP to further reduce network overhead
-
 ---
 
 ## Author & License
