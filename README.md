@@ -30,10 +30,16 @@
   <img src="docs/Sender.jpg" width="48%" alt="ESP8266 Key-Switch Wireless Sender" />
 </p>
 
-### Demo Video
-[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Watch%20Demo%20Video-FF0000?style=for-the-badge&logo=youtube)](https://www.youtube.com/watch?v=VIDEO_ID_CUA_BAC)
+<div align="center">
 
-[![RePOS Ecosystem Demo](https://img.youtube.com/vi/VIDEO_ID_CUA_BAC/hqdefault.jpg)](https://www.youtube.com/watch?v=Dwcu6_AF_p4)
+### Demo Video
+[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Watch%20Demo%20Video-FF0000?style=for-the-badge&logo=youtube)](https://www.youtube.com/shorts/Dwcu6_AF_p4)
+
+<a href="https://www.youtube.com/shorts/Dwcu6_AF_p4">
+  <img src="https://img.youtube.com/vi/Dwcu6_AF_p4/hqdefault.jpg" width="360" alt="RePOS Ecosystem Demo Video" />
+</a>
+
+</div>
 ---
 
 ## Concept & Evolution
