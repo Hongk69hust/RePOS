@@ -55,23 +55,23 @@
 
 ---
 
-## System Architecture
 
+## System Architecture
 ```mermaid
 flowchart LR
     SND["ESP8266 Sender<br/>Key-Switch + Light Sleep"]
     PC["Windows PC (RePOS V3 App)<br/>LHM 0.9.6 + RTSS Bridge (:5055)"]
     RX["ESP32 Receiver (.115)<br/>24/7 Core + BMP280 + 16x2 LCD + Relay"]
-    MON["ESP32 Touch Monitor (.116)<br/>3.5&quot; ST7796 + GT911 + 5V UPS"]
+    MON["ESP32 Touch Monitor (.116)<br/>3.5-inch ST7796 + GT911 + 5V UPS"]
     WEB["Web SCADA Dashboard<br/>Browser (LAN Auth)"]
 
-    SND -- "ESP-NOW Ch.8 (8-byte Secret)" --> RX
-    PC -- "POST /data (1s)" --> RX
-    RX -- "0.6s Pulse (Y-Splitter)" --> PC
-    MON -- "GET /summary, /events + POST /pc/power, /lcd/control" --> RX
-    MON -- "GET /fps, /icon?pid=..." --> PC
-    WEB -- "Cookie Auth + /api, /health, /update" --> RX
-    WEB -- "Monitor OTA" --> MON
+    SND -->|"ESP-NOW Ch.8 (8-byte Secret)"| RX
+    PC -->|"POST /data (1s)"| RX
+    RX -->|"0.6s Pulse (Y-Splitter)"| PC
+    MON -->|"GET /summary, /events + POST /pc/power, /lcd/control"| RX
+    MON -->|"GET /fps, /icon?pid=..."| PC
+    WEB -->|"Cookie Auth + /api, /health, /update"| RX
+    WEB -->|"Monitor OTA"| MON
 ```
 
 ---
