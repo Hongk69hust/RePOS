@@ -1,0 +1,13 @@
+﻿secrets.h
+**/secrets.h
+config.json
+config.json.tmp
+dist/
+build/
+release/
+__pycache__/
+*.pyc
+*.bin
+*.elf
+*.exe
+.vscode/
