@@ -30,8 +30,10 @@
   <img src="docs/Sender.jpg" width="48%" alt="ESP8266 Key-Switch Wireless Sender" />
 </p>
 
-<!-- Demo Video: Drag & drop your .mp4 (<10MB) into GitHub README web editor here, or paste a YouTube link -->
+### Demo Video
+[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Watch%20Demo%20Video-FF0000?style=for-the-badge&logo=youtube)](https://www.youtube.com/watch?v=VIDEO_ID_CUA_BAC)
 
+[![RePOS Ecosystem Demo](https://img.youtube.com/vi/VIDEO_ID_CUA_BAC/hqdefault.jpg)](https://www.youtube.com/watch?v=Dwcu6_AF_p4)
 ---
 
 ## Concept & Evolution
@@ -47,7 +49,7 @@
   - **Sender (ESP8266):** Uses `LIGHT_SLEEP_T` instead of Deep Sleep (eliminating the need for a second manual wake button) paired with a physical key-switch & early-press ISR latch, transmitting 8-byte authenticated `ESP-NOW` packets.
   - **Receiver (ESP32):** Triggers an opto-isolated relay (`0.6s` pulse) to toggle `PWR_SW`, reads BMP280 case temperature/pressure, cycles a 16x2 I2C LCD, computes non-linear AC power, and hosts a password-protected Web SCADA Dashboard + Web OTA.
 - **V2 — Portable 3.5" Touchscreen Monitor (ESP32 + ST7796 + GT911)**
-  - Wireless console built with **LVGL 8** + **LovyanGFX** and powered via an external 5V 3A UPS (`2x 18650`).
+  - Wireless console built with **LVGL 8.3.11** + **LovyanGFX** and powered via an external 5V 3A UPS (`2x 18650`).
   - Features Live Arc Gauges, a 60s Thermal History Chart, **RTSS Gaming FPS Dashboard** (1% Low, 0.1% Low, Frametime, VRAM/RAM, Clocks, Game Icons), synced Alert Bell, customizable RGB themes, Sleep/Wake, and calibrated battery telemetry.
 - **V3 — Windows Telemetry Hub & One-Click Installer (`RePOS_setup.exe`)**
   - Replaces manual V1 scripts with a native **PySide6 Desktop App** + **Local Web Hub (`:5055`)** + **System Tray daemon**.
@@ -82,7 +84,7 @@ flowchart LR
 RePOS Ecosystem/
 ├── Firmware/
 │   ├── Receiver/       # ESP32 24/7 Hardened Receiver + Web SCADA Dashboard
-│   ├── Monitor/        # ESP32 3.5" ST7796 + GT911 Touch Monitor (LVGL 8)
+│   ├── Monitor/        # ESP32 3.5" ST7796 + GT911 Touch Monitor (LVGL 8.3.11)
 │   └── Sender/         # ESP8266 Key-Switch + Forced Light Sleep ESP-NOW Sender
 ├── RePOS app/          # V3 Python Telemetry Hub, Inno Setup script (.iss) & icon
 ├── Hardware/           # 3D-printed enclosure files (STL/STEP)
