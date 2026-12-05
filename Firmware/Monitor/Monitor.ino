@@ -136,117 +136,106 @@ struct IconCacheEntry {
   uint8_t  buf[GAME_ICON_BYTES];
 };
 // CUSTOM DARK OTA PAGE (/update)
-const char MON_UPDATE_HTML[] PROGMEM = R"HTML(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<title>RePOS — Monitor OTA</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at top right,#152137,#0b1120 55%);color:#e8eef8;font-family:Inter,"Segoe UI",system-ui,sans-serif}
-.card{width:100%;max-width:460px;padding:24px;border-radius:14px;border:1px solid #29374c;background:#151f30;box-shadow:0 24px 60px rgba(0,0,0,.5)}
-.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid #29374c}
-.title{display:flex;align-items:center;gap:10px;font-size:1.1rem;font-weight:750}
-.badge{width:34px;height:34px;display:grid;place-items:center;border-radius:9px;background:rgba(16,41,30,1);border:1px solid #216b48;color:#4ade80;font-size:1.1rem}
-.back{color:#93a4bb;text-decoration:none;font-size:.82rem;padding:6px 10px;border:1px solid #29374c;border-radius:8px;background:rgba(17,26,41,.7)}
-.back:hover{color:#e8eef8;border-color:#60a5fa}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
-label{display:block;font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:#93a4bb;margin-bottom:5px}
-input[type=text],input[type=password]{width:100%;padding:10px 12px;border-radius:9px;border:1px solid #29374c;background:#0b1120;color:#e8eef8;font:inherit;font-size:.88rem;outline:none}
-input:focus{border-color:#60a5fa}
-.drop{position:relative;padding:22px 16px;border:1.5px dashed #3b4f6e;border-radius:11px;background:rgba(11,17,32,.65);text-align:center;cursor:pointer;transition:.15s;margin-bottom:14px}
-.drop:hover,.drop.drag{border-color:#4ade80;background:rgba(16,41,30,.35)}
-.drop input{position:absolute;inset:0;opacity:0;cursor:pointer}
-.drop-main{font-size:.9rem;font-weight:650;color:#e8eef8}
-.drop-sub{margin-top:4px;font-size:.76rem;color:#93a4bb}
-.bar-wrap{height:10px;border-radius:999px;background:#0b1120;border:1px solid #29374c;overflow:hidden;margin-bottom:10px}
-.bar{height:100%;width:0%;background:linear-gradient(90deg,#22c55e,#4ade80);transition:width .15s}
-.btn{width:100%;padding:11px;border:1px solid #216b48;border-radius:10px;background:rgba(16,41,30,1);color:#4ade80;font:inherit;font-size:.92rem;font-weight:750;cursor:pointer;transition:.15s}
-.btn:hover:not(:disabled){filter:brightness(1.15)}
-.btn:disabled{opacity:.55;cursor:not-allowed}
-.msg{margin-top:12px;font-size:.82rem;text-align:center;color:#93a4bb;min-height:1.2em}
-.msg.ok{color:#4ade80}.msg.err{color:#fb7185}
-@media(max-width:480px){.row{grid-template-columns:1fr}}
-</style>
-</head>
-<body>
-<div class="card">
-  <div class="head">
-    <div class="title"><span class="badge">&#8984;</span><span>Monitor OTA</span></div>
-    <a class="back" href="http://192.168.1.115/">&#8592; Dashboard</a>
-  </div>
-  <form id="f">
-    <div class="row">
-      <div><label for="u">Username</label><input id="u" type="text" value="Monitor" autocomplete="username" required></div>
-      <div><label for="p">Password</label><input id="p" type="password" placeholder="Enter password" autocomplete="current-password" required></div>
-    </div>
-    <div class="drop" id="drop">
-      <input id="file" type="file" accept=".bin" required>
-      <div class="drop-main" id="fname">Drop .bin firmware here or click to browse</div>
-      <div class="drop-sub">Arduino IDE: Sketch &#8594; Export Compiled Binary (Ctrl+Alt+S)</div>
-    </div>
-    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
-    <button class="btn" id="btn" type="submit">Upload &amp; Flash Firmware</button>
-    <div class="msg" id="msg">Ready</div>
-  </form>
-</div>
-<script>
-const $=id=>document.getElementById(id);
-const drop=$('drop'),fileIn=$('file'),msg=$('msg'),bar=$('bar'),btn=$('btn');
-function showFile(f){
-  if(!f)return;
-  if(f.name.toLowerCase().endsWith('.ino')){
-    msg.className='msg err';
-    msg.textContent='Source .ino files cannot be flashed! Press Ctrl+Alt+S in Arduino IDE to export a .bin file.';
-    fileIn.value='';$('fname').textContent='Drop .bin firmware here or click to browse';return;
-  }
-  $('fname').textContent=`${f.name} (${(f.size/1024).toFixed(1)} KB)`;
-  msg.className='msg';msg.textContent='Ready to upload';
-}
-fileIn.addEventListener('change',()=>showFile(fileIn.files[0]));
-['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('drag');}));
-['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('drag');}));
-drop.addEventListener('drop',e=>{if(e.dataTransfer.files.length){fileIn.files=e.dataTransfer.files;showFile(fileIn.files[0]);}});
-$('f').addEventListener('submit',e=>{
-  e.preventDefault();
-  const f=fileIn.files[0];if(!f)return;
-  btn.disabled=true;bar.style.width='0%';msg.className='msg';msg.textContent='Authenticating & uploading...';
-  const fd=new FormData();fd.append('update',f,f.name);
-  const xhr=new XMLHttpRequest();
-  xhr.open('POST','/update',true);
-  xhr.setRequestHeader('X-OTA-User',$('u').value.trim());
-  xhr.setRequestHeader('X-OTA-Pass',$('p').value);
-  xhr.upload.onprogress=ev=>{
-    if(ev.lengthComputable){
-      const pct=Math.round(ev.loaded*100/ev.total);
-      bar.style.width=pct+'%';
-      msg.textContent=`Uploading: ${Math.round(ev.loaded/1024)} / ${Math.round(ev.total/1024)} KB (${pct}%)`;
-    }
-  };
-  xhr.onload=()=>{
-    let d={};try{d=JSON.parse(xhr.responseText);}catch{}
-    if(xhr.status===200&&d.ok){
-      bar.style.width='100%';msg.className='msg ok';
-      let sec=6;
-      const iv=setInterval(()=>{
-        msg.textContent=`Completed! Monitor is rebooting (${sec}s)...`;
-        if(--sec<=0){clearInterval(iv);location.href='http://192.168.1.115/';}
-      },1000);
-    }else{
-      btn.disabled=false;msg.className='msg err';
-      msg.textContent=d.error||('Upload failed (HTTP '+xhr.status+')');
-    }
-  };
-  xhr.onerror=()=>{btn.disabled=false;msg.className='msg err';msg.textContent='Connection lost during upload.';};
-  xhr.send(fd);
-});
-</script>
-</body>
-</html>
-)HTML";
+const char MON_UPDATE_HTML[] PROGMEM =
+  "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+  "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+  "<link rel='icon' type='image/svg+xml' href='/favicon.svg'>"
+  "<title>RePOS — Monitor OTA</title>"
+  "<style>"
+  "*{box-sizing:border-box}"
+  "body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at top right,#152137,#0b1120 55%);color:#e8eef8;font-family:Inter,'Segoe UI',system-ui,sans-serif}"
+  ".card{width:100%;max-width:460px;padding:24px;border-radius:14px;border:1px solid #29374c;background:#151f30;box-shadow:0 24px 60px rgba(0,0,0,.5)}"
+  ".head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid #29374c}"
+  ".title{display:flex;align-items:center;gap:10px;font-size:1.1rem;font-weight:750}"
+  ".badge{width:34px;height:34px;display:grid;place-items:center;border-radius:9px;background:rgba(16,41,30,1);border:1px solid #216b48;color:#4ade80;font-size:1.1rem}"
+  ".back{color:#93a4bb;text-decoration:none;font-size:.82rem;padding:6px 10px;border:1px solid #29374c;border-radius:8px;background:rgba(17,26,41,.7)}"
+  ".back:hover{color:#e8eef8;border-color:#60a5fa}"
+  ".field{margin-bottom:14px}"
+  "label{display:block;font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:#93a4bb;margin-bottom:5px}"
+  "input[type=password]{width:100%;padding:10px 12px;border-radius:9px;border:1px solid #29374c;background:#0b1120;color:#e8eef8;font:inherit;font-size:.88rem;outline:none}"
+  "input:focus{border-color:#60a5fa}"
+  ".drop{display:block;position:relative;padding:22px 16px;border:1.5px dashed #3b4f6e;border-radius:11px;background:rgba(11,17,32,.65);text-align:center;cursor:pointer;transition:.15s;margin-bottom:14px;text-transform:none;letter-spacing:normal;font-weight:normal}"
+  ".drop:hover,.drop.drag{border-color:#4ade80;background:rgba(16,41,30,.35)}"
+  ".file-hidden{position:fixed;left:-9999px;top:-9999px;opacity:0}"
+  ".drop-main{font-size:.9rem;font-weight:650;color:#e8eef8}"
+  ".drop-sub{margin-top:4px;font-size:.76rem;color:#93a4bb}"
+  ".bar-wrap{height:10px;border-radius:999px;background:#0b1120;border:1px solid #29374c;overflow:hidden;margin-bottom:10px}"
+  ".bar{height:100%;width:0%;background:linear-gradient(90deg,#22c55e,#4ade80);transition:width .15s}"
+  ".btn{width:100%;padding:11px;border:1px solid #216b48;border-radius:10px;background:rgba(16,41,30,1);color:#4ade80;font:inherit;font-size:.92rem;font-weight:750;cursor:pointer;transition:.15s}"
+  ".btn:hover:not(:disabled){filter:brightness(1.15)}"
+  ".btn:disabled{opacity:.55;cursor:not-allowed}"
+  ".msg{margin-top:12px;font-size:.82rem;text-align:center;color:#93a4bb;min-height:1.2em}"
+  ".msg.ok{color:#4ade80}.msg.err{color:#fb7185}"
+  "</style></head><body>"
+  "<div class='card'>"
+  "<div class='head'><div class='title'><span class='badge'>&#8984;</span><span>Monitor OTA</span></div>"
+  "<a class='back' href='http://192.168.1.115/'>&#8592; Dashboard</a></div>"
+  "<form id='f'>"
+  "<div class='field'><label for='p'>Confirm Password</label>"
+  "<input id='p' type='password' placeholder='Enter access password' autocomplete='current-password' required></div>"
+  "<label class='drop' id='drop' for='file'>"
+  "<input class='file-hidden' id='file' type='file' accept='.bin'>"
+  "<div class='drop-main' id='fname'>Drop .bin firmware here or click to browse</div>"
+  "<div class='drop-sub'>Arduino IDE: Sketch &#8594; Export Compiled Binary (Ctrl+Alt+S)</div>"
+  "</label>"
+  "<div class='bar-wrap'><div class='bar' id='bar'></div></div>"
+  "<button class='btn' id='btn' type='submit'>Upload &amp; Flash Firmware</button>"
+  "<div class='msg' id='msg'>Ready</div>"
+  "</form></div>"
+  "<script>\n"
+  "const $=id=>document.getElementById(id);\n"
+  "const drop=$('drop'),fileIn=$('file'),msg=$('msg'),bar=$('bar'),btn=$('btn');\n"
+  "let selectedFile=null;\n"
+  "function showFile(f){\n"
+  "  if(!f)return;\n"
+  "  if(f.name.toLowerCase().endsWith('.ino')){\n"
+  "    selectedFile=null;fileIn.value='';\n"
+  "    msg.className='msg err';\n"
+  "    msg.textContent='Source .ino files cannot be flashed! Press Ctrl+Alt+S in Arduino IDE to export a .bin file.';\n"
+  "    $('fname').textContent='Drop .bin firmware here or click to browse';return;\n"
+  "  }\n"
+  "  selectedFile=f;\n"
+  "  $('fname').textContent=f.name+' ('+(f.size/1024).toFixed(1)+' KB)';\n"
+  "  msg.className='msg';msg.textContent='Ready to upload';\n"
+  "}\n"
+  "fileIn.addEventListener('change',()=>showFile(fileIn.files[0]));\n"
+  "['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();e.stopPropagation();drop.classList.add('drag');}));\n"
+  "['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();e.stopPropagation();drop.classList.remove('drag');}));\n"
+  "drop.addEventListener('drop',e=>{if(e.dataTransfer&&e.dataTransfer.files.length)showFile(e.dataTransfer.files[0]);});\n"
+  "$('f').addEventListener('submit',e=>{\n"
+  "  e.preventDefault();\n"
+  "  const f=selectedFile||fileIn.files[0];\n"
+  "  if(!f){msg.className='msg err';msg.textContent='Please choose a .bin file first!';return;}\n"
+  "  btn.disabled=true;bar.style.width='0%';msg.className='msg';msg.textContent='Authenticating & uploading...';\n"
+  "  const fd=new FormData();fd.append('update',f,f.name);\n"
+  "  const xhr=new XMLHttpRequest();\n"
+  "  xhr.open('POST','/update',true);\n"
+  "  xhr.setRequestHeader('X-OTA-Pass',$('p').value);\n"
+  "  xhr.upload.onprogress=ev=>{\n"
+  "    if(ev.lengthComputable){\n"
+  "      const pct=Math.round(ev.loaded*100/ev.total);\n"
+  "      bar.style.width=pct+'%';\n"
+  "      msg.textContent='Uploading: '+Math.round(ev.loaded/1024)+' / '+Math.round(ev.total/1024)+' KB ('+pct+'%)';\n"
+  "    }\n"
+  "  };\n"
+  "  xhr.onload=()=>{\n"
+  "    let d={};try{d=JSON.parse(xhr.responseText);}catch{}\n"
+  "    if(xhr.status===200&&d.ok){\n"
+  "      bar.style.width='100%';msg.className='msg ok';\n"
+  "      let sec=6;\n"
+  "      const iv=setInterval(()=>{\n"
+  "        msg.textContent='Flash successful! Rebooting ('+sec+'s)...';\n"
+  "        if(--sec<=0){clearInterval(iv);location.href='http://192.168.1.115/';}\n"
+  "      },1000);\n"
+  "    }else{\n"
+  "      btn.disabled=false;msg.className='msg err';\n"
+  "      msg.textContent=d.error||('Upload failed (HTTP '+xhr.status+')');\n"
+  "    }\n"
+  "  };\n"
+  "  xhr.onerror=()=>{btn.disabled=false;msg.className='msg err';msg.textContent='Connection lost during upload.';};\n"
+  "  xhr.send(fd);\n"
+  "});\n"
+  "</script></body></html>";
 // DISPLAY & TOUCH HARDWARE (ST7796 + GT911)
 class LGFX_Escreen : public lgfx::LGFX_Device {
   lgfx::Panel_ST7796 _panel;
@@ -311,13 +300,17 @@ uint8_t  otaConsecFails    = 0;
 bool     otaFail5Alerted   = false;
 bool     otaUploadStarted  = false;
 bool     otaUploadAuthed   = false;
+static portMUX_TYPE uptimeMux = portMUX_INITIALIZER_UNLOCKED;
 uint64_t getUptimeSeconds() {
   static uint32_t lastMs = 0;
   static uint64_t totalMs = 0;
+  portENTER_CRITICAL(&uptimeMux);
   uint32_t now = millis();
   totalMs += (uint32_t)(now - lastMs);
   lastMs = now;
-  return totalMs / 1000ULL;
+  uint64_t sec = totalMs / 1000ULL;
+  portEXIT_CRITICAL(&uptimeMux);
+  return sec;
 }
 void pushMonEvent(uint8_t code, const char* meta = nullptr) {
   if (!dataMutex || xSemaphoreTake(dataMutex, pdMS_TO_TICKS(30)) != pdTRUE) return;
@@ -773,6 +766,7 @@ bool sendLcdControlCommand(bool targetState, bool* outEnabled) {
 void setupMonitorWebServer() {
   const char* otaHeaders[] = { "X-OTA-User", "X-OTA-Pass" };
   monServer.collectHeaders(otaHeaders, 2);
+  monServer.enableDelay(false);
   monServer.on("/", HTTP_GET, []() { monServer.sendHeader("Location", "/update"); monServer.send(302, "text/plain", ""); });
   monServer.on("/favicon.ico", HTTP_GET, []() { monServer.send(204); });
   monServer.on("/favicon.svg", HTTP_GET, []() {
@@ -793,20 +787,32 @@ void setupMonitorWebServer() {
     monServer.sendHeader("Access-Control-Allow-Origin", "*");
     monServer.send(200, "application/json", buf);
   });
-  monServer.on("/update", HTTP_GET, []() { monServer.send_P(200, "text/html; charset=utf-8", MON_UPDATE_HTML); });
+  monServer.on("/update", HTTP_GET, []() {
+    monServer.sendHeader("Cache-Control", "no-store");
+    monServer.sendHeader("Connection", "close");
+    monServer.send_P(200, "text/html; charset=utf-8", MON_UPDATE_HTML);
+  });
   monServer.on("/update", HTTP_POST,
     []() {
       String clientIp = monServer.client().remoteIP().toString();
-      bool authed = (monServer.header("X-OTA-User") == OTA_USER && monServer.header("X-OTA-Pass") == OTA_PASS);
+      bool authed = (monServer.header("X-OTA-Pass") == OTA_PASS) &&
+                    (!monServer.hasHeader("X-OTA-User") || monServer.header("X-OTA-User") == OTA_USER);
       if (!otaUploadStarted) recordOtaSecurity(clientIp, authed);
       otaUploadStarted = false;
       monServer.sendHeader("Connection", "close");
       if (!authed) {
-        monServer.send(401, "application/json", "{\"ok\":false,\"error\":\"Invalid username or password!\"}");
+        monServer.send(401, "application/json", "{\"ok\":false,\"error\":\"Invalid password!\"}");
         return;
       }
       bool ok = !Update.hasError();
-      monServer.send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Flash write failed!\"}");
+    if (ok) {
+      monServer.send(200, "application/json", "{\"ok\":true}");
+    } else {
+      char errBuf[96];
+      snprintf(errBuf, sizeof(errBuf), "{\"ok\":false,\"error\":\"%s (free=%u)\"}",
+               Update.errorString(), (unsigned)ESP.getFreeSketchSpace());
+      monServer.send(500, "application/json", errBuf);
+    }
       otaInProgress = false;
       if (ok) { delay(400); ESP.restart(); }
     },
@@ -815,7 +821,8 @@ void setupMonitorWebServer() {
       if (upload.status == UPLOAD_FILE_START) {
         otaUploadStarted = true;
         String clientIp = monServer.client().remoteIP().toString();
-        otaUploadAuthed = (monServer.header("X-OTA-User") == OTA_USER && monServer.header("X-OTA-Pass") == OTA_PASS);
+        otaUploadAuthed = (monServer.header("X-OTA-Pass") == OTA_PASS) &&
+                          (!monServer.hasHeader("X-OTA-User") || monServer.header("X-OTA-User") == OTA_USER);
         recordOtaSecurity(clientIp, otaUploadAuthed);
         if (!otaUploadAuthed) return;
         otaInProgress = true;
@@ -1076,13 +1083,16 @@ static lv_disp_draw_buf_t draw_buf;
 static lv_color_t* buf1 = nullptr;
 static lv_color_t* buf2 = nullptr;
 void my_disp_flush(lv_disp_drv_t* disp, const lv_area_t* area, lv_color_t* color_p) {
-  uint32_t w = (area->x2 - area->x1 + 1), h = (area->y2 - area->y1 + 1);
-  if (lcd.getStartCount() == 0) lcd.startWrite();
+  uint32_t w = (area->x2 - area->x1 + 1);
+  uint32_t h = (area->y2 - area->y1 + 1);
+  lcd.startWrite();
 #if LV_COLOR_16_SWAP
   lcd.pushImageDMA(area->x1, area->y1, w, h, (lgfx::swap565_t*)&color_p->full);
 #else
   lcd.pushImageDMA(area->x1, area->y1, w, h, (lgfx::rgb565_t*)&color_p->full);
 #endif
+  lcd.waitDMA();
+  lcd.endWrite();
   lv_disp_flush_ready(disp);
 }
 void my_touchpad_read(lv_indev_drv_t* indev_driver, lv_indev_data_t* data) {
@@ -1408,15 +1418,16 @@ void setLcdBtnVisual(int cmdState, bool known, bool enabled) {
     lv_obj_set_style_bg_color(ui.bulbParts[2], COL_TEXT, 0);
     for (int i = 0; i < 5; i++) lv_obj_add_flag(ui.bulbRays[i], LV_OBJ_FLAG_HIDDEN);
   } else if (lit) {
-    lv_obj_set_style_bg_color(ui.btnLcd, COL_BULB_ON_BG, 0);
-    lv_obj_set_style_border_color(ui.btnLcd, COL_BULB_ON_BRD, 0);
+    lv_color_t fg = themeVal();
+    lv_obj_set_style_bg_color(ui.btnLcd, themeBg(), 0);
+    lv_obj_set_style_border_color(ui.btnLcd, themeBorder(), 0);
     for (int i = 0; i < 2; i++) {
-      lv_obj_set_style_bg_color(ui.bulbParts[i], COL_BULB_ON_FG, 0);
+      lv_obj_set_style_bg_color(ui.bulbParts[i], fg, 0);
       lv_obj_set_style_bg_opa(ui.bulbParts[i], LV_OPA_COVER, 0);
-      lv_obj_set_style_border_color(ui.bulbParts[i], COL_BULB_ON_FG, 0);
+      lv_obj_set_style_border_color(ui.bulbParts[i], fg, 0);
     }
-    lv_obj_set_style_bg_color(ui.bulbParts[2], COL_BULB_ON_FG, 0);
-    for (int i = 0; i < 5; i++) { lv_obj_set_style_bg_color(ui.bulbRays[i], COL_BULB_ON_FG, 0); lv_obj_clear_flag(ui.bulbRays[i], LV_OBJ_FLAG_HIDDEN); }
+    lv_obj_set_style_bg_color(ui.bulbParts[2], fg, 0);
+    for (int i = 0; i < 5; i++) { lv_obj_set_style_bg_color(ui.bulbRays[i], fg, 0); lv_obj_clear_flag(ui.bulbRays[i], LV_OBJ_FLAG_HIDDEN); }
   } else {
     lv_obj_set_style_bg_color(ui.btnLcd, subBgColor(), 0);
     lv_obj_set_style_border_color(ui.btnLcd, COL_BORDER_BASE, 0);
@@ -1716,7 +1727,7 @@ void setActiveEditedRgb(uint32_t rgb) {
   else accentRgb = rgb;
 }
 void updateColorPresetsUI() {
-  if (!ui.brightModal) return;
+  if (!ui.brightModal || !ui.brightDlg) return;
   const uint32_t* presets = getActivePresetArray();
   uint32_t cur = getActiveEditedRgb();
   int matched = -1;
@@ -1729,11 +1740,13 @@ void updateColorPresetsUI() {
   }
   if (ui.swatchCheck) {
     if (matched >= 0) {
-      lv_obj_set_parent(ui.swatchCheck, ui.swatchBtns[matched]);
       lv_obj_set_style_text_color(ui.swatchCheck, autoContrastText(presets[matched]), 0);
-      lv_obj_center(ui.swatchCheck);
+      lv_obj_align_to(ui.swatchCheck, ui.swatchBtns[matched], LV_ALIGN_CENTER, 0, 0);
+      lv_obj_move_foreground(ui.swatchCheck);
       lv_obj_clear_flag(ui.swatchCheck, LV_OBJ_FLAG_HIDDEN);
-    } else lv_obj_add_flag(ui.swatchCheck, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_obj_add_flag(ui.swatchCheck, LV_OBJ_FLAG_HIDDEN);
+    }
   }
 }
 void syncRgbControlsToTarget() {
@@ -1752,20 +1765,29 @@ void applyThemePreviewToModal() {
   lv_color_t bg = themeBg(), brd = themeBorder(), val = themeVal(), mainBg = mainBgColor();
   uint32_t edited = getActiveEditedRgb();
   lv_color_t edCol = lv_color_hex(edited);
+
   lv_style_set_bg_color(&styleSliderMain, mainBg);
   lv_style_set_bg_color(&styleSliderInd, val);
   lv_style_set_border_color(&styleSliderKnob, val);
+  if (ui.brightSlider) lv_obj_invalidate(ui.brightSlider);
+  for (int i = 0; i < 3; i++) {
+    if (ui.rgbSliders[i]) lv_obj_invalidate(ui.rgbSliders[i]);
+  }
+
   lv_obj_set_style_bg_color(ui.brightDlg, subBgColor(), 0);
   lv_obj_set_style_border_color(ui.brightDlg, brd, 0);
   lv_obj_set_style_text_color(ui.brightValLbl, val, 0);
   lv_obj_set_style_bg_color(ui.colorPreview, edCol, 0);
+
   char hbuf[10]; snprintf(hbuf, sizeof(hbuf), "#%06lX", (unsigned long)edited);
   lv_label_set_text(ui.previewHexLbl, hbuf);
   lv_obj_set_style_text_color(ui.previewHexLbl, autoContrastText(edited), 0);
+
   lv_obj_set_style_bg_color(ui.btnBrightDone, bg, 0);
   lv_obj_set_style_border_color(ui.btnBrightDone, brd, 0);
   lv_obj_set_style_text_color(ui.lblBrightDone, val, 0);
   lv_obj_set_style_bg_color(ui.btnThemeReset, mainBg, 0);
+
   lv_color_t tFg = autoContrastText(accentRgb);
   for (int i = 0; i < 3; i++) {
     bool sel = (colorEditTarget == i);
@@ -1774,7 +1796,6 @@ void applyThemePreviewToModal() {
     lv_obj_set_style_text_color(lv_obj_get_child(ui.targetBtns[i], 0), sel ? tFg : COL_MUTED, 0);
   }
   updateColorPresetsUI();
-  lv_obj_invalidate(ui.brightDlg);
 }
 void applyThemeToUI() {
   lv_color_t bg = themeBg(), brd = themeBorder(), val = themeVal(), mainBg = mainBgColor(), subBg = subBgColor();
@@ -1805,18 +1826,28 @@ void applyThemeToUI() {
   if (powerFeedbackUntil == 0) setPowerBtnVisual(CMD_IDLE);
   if (!lcdSending && lcdFeedbackUntil == 0) setLcdBtnVisual(CMD_IDLE, uiLcdKnown, uiLcdEnabled);
   updateBellBadgeUI(uiSnap.rxErrUnread + uiSnap.monErrUnread);
-  if (lastConnState == 2) { lv_obj_set_style_bg_color(ui.statusDot, val, 0); lv_obj_set_style_text_color(ui.statusLbl, val, 0); }
+  if (lastConnState == 2) {
+    lv_obj_set_style_bg_color(ui.statusDot, val, 0);
+    lv_obj_set_style_text_color(ui.statusLbl, val, 0);
+  }
   if (lastBatPctShown >= 0) renderBatteryVisual(lastBatPctShown, lastBatChgShown == 1);
   for (int i = 0; i < 4; i++) {
     int prev = ui.cards[i].currentStatus;
-    if (prev == STATUS_NORMAL || prev == STATUS_NONE) { ui.cards[i].currentStatus = STATUS_INIT; applyCardTheme(i, prev); }
+    if (prev == STATUS_NORMAL || prev == STATUS_NONE) {
+      ui.cards[i].currentStatus = STATUS_INIT;
+      applyCardTheme(i, prev);
+    }
   }
   lv_obj_set_style_bg_color(ui.fpsBtnFilter, bg, 0);
   lv_obj_set_style_border_color(ui.fpsBtnFilter, brd, 0);
   lv_obj_set_style_text_color(lv_obj_get_child(ui.fpsBtnFilter, 0), val, 0);
   lv_chart_set_series_color(ui.fpsChart, ui.serFps, val);
   applyThemePreviewToModal();
-  lv_obj_invalidate(lv_scr_act());
+
+  lv_mem_monitor_t mon;
+  lv_mem_monitor(&mon);
+  Serial.printf("[THEME] heap=%u lv_free=%u lv_used=%u%%\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)mon.free_size, (unsigned)mon.used_pct);
 }
 void saveThemeToPrefs() {
   prefs.putUChar("bright", currentBrightness);
@@ -2063,23 +2094,28 @@ void onColorTargetClick(lv_event_t* e) {
   applyThemePreviewToModal();
 }
 void onRgbSliderChanged(lv_event_t* e) {
+  if (!ui.brightModal) return;
   uint8_t r = (uint8_t)constrain((int)lv_slider_get_value(ui.rgbSliders[0]), 0, 255);
   uint8_t g = (uint8_t)constrain((int)lv_slider_get_value(ui.rgbSliders[1]), 0, 255);
   uint8_t b = (uint8_t)constrain((int)lv_slider_get_value(ui.rgbSliders[2]), 0, 255);
   setActiveEditedRgb(packRgb(r, g, b));
   char buf[6];
   uint8_t v[3] = { r, g, b };
-  for (int i = 0; i < 3; i++) { snprintf(buf, sizeof(buf), "%u", v[i]); lv_label_set_text(ui.rgbValLbls[i], buf); }
+  for (int i = 0; i < 3; i++) {
+    snprintf(buf, sizeof(buf), "%u", v[i]);
+    lv_label_set_text(ui.rgbValLbls[i], buf);
+  }
   applyThemePreviewToModal();
 }
-void onRgbSliderReleased(lv_event_t* e) { applyThemeToUI(); saveThemeToPrefs(); }
+void onRgbSliderReleased(lv_event_t* e) {
+  applyThemeToUI();
+}
 void onPresetClick(lv_event_t* e) {
   uint8_t idx = (uint8_t)(intptr_t)lv_event_get_user_data(e);
   if (idx >= PRESET_COUNT) return;
   setActiveEditedRgb(getActivePresetArray()[idx]);
   syncRgbControlsToTarget();
   applyThemeToUI();
-  saveThemeToPrefs();
 }
 void onThemeResetClick(lv_event_t* e) {
   accentRgb = 0x45EB81; mainBgRgb = 0x060A13; subBgRgb = 0x151F30;
@@ -2832,7 +2868,7 @@ void setup() {
   ledcSetup(0, 5000, 8); ledcAttachPin(BACKLIGHT_PIN, 0);
 #endif
   applyBacklightPwm(currentBrightness);
-  lcd.init(); lcd.setRotation(3); lv_init();
+  lcd.init(); lcd.setRotation(1); lv_init();
   size_t bufPixels = 480 * 20;
   buf1 = (lv_color_t*)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_DMA);
   buf2 = (lv_color_t*)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_DMA);
