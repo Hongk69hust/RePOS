@@ -43,11 +43,12 @@
 #include <ctype.h>
 #include <string.h>
 #include <strings.h>
+static_assert(sizeof(time_t) >= 8, "Use ESP32 Board Core 3.x (64-bit time_t)!");
 // ======================== WIFI & SECURITY CONFIG ========================
 const char* WIFI_SSID = "YOUR_WIFI_SSID"; // Enter your wifi name
 const char* WIFI_PASS = "YOUR_WIFI_PASS"; // Enter your wifi password 
 // Single password for Web Dashboard & OTA (/update)
-const char* WEB_AUTH_PASS = "WEB_AUTH_PASS"; // Set new password for yours
+const char* WEB_AUTH_PASS = "YOUR_OTA_PASS"; // Set new password for yours
 // Secret API key for Wi-Fi HTTP Sender (POST /pc/power)
 const char* SENDER_API_KEY = "CHANGE_ME_API_KEY"; //Set your new API key
 // Enforce static IP allowlist for PC telemetry (/data) & Monitor polling (/summary)
@@ -99,8 +100,16 @@ WebServer server(80);
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 Adafruit_BMP280 bmp;
 DynamicJsonDocument pcDoc(12288);
+static char rxInBuf[9600];
 static char latestJsonBuf[10240] = "{\"sensors\":[]}";
 static size_t latestJsonLen = 14;
+inline void safeWdtReset() {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+  if (esp_task_wdt_status(NULL) == ESP_OK) esp_task_wdt_reset();
+#else
+  esp_task_wdt_reset();
+#endif
+}
 bool bmpAvailable = false;
 uint8_t bmpFailCount = 0;
 char macStr[18]         = "00:00:00:00:00:00";
@@ -116,6 +125,7 @@ int64_t lastPcDataMs      = -1;
 int64_t lastBmpReadMs     = 0;
 int64_t lastLcdPageMs     = 0;
 int64_t pulseStartMs      = 0;
+int64_t otaLastChunkMs    = 0;
 // PERMANENT SESSION COOKIE AUTH (Valid until ESP32 reboot/reflash or Sign Out)
 #define MAX_SESSIONS 6
 struct AuthSession {
@@ -605,7 +615,7 @@ bool writeClientAll(WiFiClient& client, const uint8_t* data, size_t len) {
       if (nowMs() - lastProgress > 1500) return false;
       delay(1);
     }
-    esp_task_wdt_reset();
+    safeWdtReset();
   }
   return true;
 }
@@ -883,7 +893,7 @@ h1{margin:0;font-size:clamp(1.25rem,2.4vw,1.65rem);font-weight:750;letter-spacin
 .remote-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--button-bg)}
 .remote-item-label{font-size:.85rem;font-weight:650;color:var(--text)}
 .remote-item .btn{min-width:130px;min-height:36px;padding:7px 12px}
-.tools-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0 14px}
+.tools-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:12px 0 14px}
 .tool-card{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel-glass);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
 .tool-card .btn{min-width:108px;min-height:36px;padding:7px 12px}
 .level-green{background:var(--status-green-bg);border-color:var(--status-green-border);color:var(--green)}
@@ -948,7 +958,7 @@ tbody tr:hover{filter:brightness(1.1)}
 .status{margin-top:18px;padding:11px 14px;border:1px solid var(--border);border-radius:9px;background:var(--panel-glass);color:var(--muted);font-size:.78rem;line-height:1.6}
 footer{margin-top:22px;padding:16px 0 4px;border-top:1px solid var(--border);color:var(--muted);font-size:.78rem;text-align:center}
 footer strong{color:var(--text-secondary)}
-@media(max-width:960px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}.remote-card{grid-column:1/-1}.tools-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:960px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}.remote-card{grid-column:1/-1}.tools-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:760px){.tools-grid{grid-template-columns:1fr}}
 @media(max-width:640px){body{padding:12px}.header-meta{align-items:flex-start}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.remote-grid{grid-template-columns:1fr}.swatch-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.health-grid{grid-template-columns:1fr}.card{padding:13px}}
 @media(max-width:480px){.tools-grid{grid-template-columns:1fr}}
@@ -1022,10 +1032,11 @@ footer strong{color:var(--text-secondary)}
     </section>
   </div>
   <section class="tools-grid">
-    <div class="tool-card"><span class="remote-item-label">MCU Health</span><button type="button" id="btnOpenHealth" class="btn btn-accent">HEALTH</button></div>
-    <div class="tool-card"><span class="remote-item-label">Receiver OTA</span><a id="btnUpdateRx" class="btn" href="/update" target="_blank" rel="noopener" title="Upload firmware for Receiver">UPDATE</a></div>
-    <div class="tool-card"><span class="remote-item-label">Monitor OTA</span><a id="btnUpdateMon" class="btn is-disabled" href="#" target="_blank" rel="noopener" title="Waiting for Monitor IP...">UPDATE</a></div>
-  </section>
+  <div class="tool-card"><span class="remote-item-label">Receiver Health</span><button type="button" id="btnOpenHealth" class="btn btn-accent">HEALTH</button></div>
+  <div class="tool-card"><span class="remote-item-label">Monitor Health</span><button type="button" id="btnOpenMonHealth" class="btn btn-accent">HEALTH</button></div>
+  <div class="tool-card"><span class="remote-item-label">Receiver OTA</span><a id="btnUpdateRx" class="btn" href="/update" target="_blank" rel="noopener" title="Upload firmware for Receiver">UPDATE</a></div>
+  <div class="tool-card"><span class="remote-item-label">Monitor OTA</span><a id="btnUpdateMon" class="btn is-disabled" href="#" target="_blank" rel="noopener" title="Waiting for Monitor IP...">UPDATE</a></div>
+</section>
   <section class="filter-bar">
     <span class="filter-bar-title">Display Filters</span>
     <div class="filter-chips">
@@ -1063,6 +1074,20 @@ footer strong{color:var(--text-secondary)}
     <div class="modal-footer"><span class="note" id="healthStatus" style="margin:0">Live polling: 1s</span><div style="display:flex;gap:8px"><button type="button" id="btnRefreshHealth" class="btn">Refresh Now</button><button type="button" id="btnDoneHealth" class="btn active">Close</button></div></div>
   </div>
 </div>
+<div class="modal-backdrop" id="monHealthModal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="monHealthTitle">
+    <div class="modal-header"><div class="modal-title" id="monHealthTitle"><span class="modal-title-badge">&#9829;</span><span>Monitor System Health</span></div><button type="button" id="btnCloseMonHealth" class="btn" style="padding:5px 10px">&#10005;</button></div>
+    <div class="health-grid">
+      <div class="health-item"><div class="health-k">Uptime</div><div class="health-v num" id="mhUptime">--</div><div class="health-sub" id="mhDevice">Device: ESP32-Monitor</div></div>
+      <div class="health-item"><div class="health-k">Wi-Fi Signal (RSSI)</div><div class="health-v num" id="mhRssi">--</div><div class="health-sub" id="mhRssiQuality">--</div></div>
+      <div class="health-item"><div class="health-k">Free Heap</div><div class="health-v num" id="mhFreeHeap">--</div><div class="health-sub" id="mhMinHeap">Min Free: --</div></div>
+      <div class="health-item"><div class="health-k">Max Free Block</div><div class="health-v num" id="mhMaxBlock">--</div><div class="health-sub" id="mhFrag">Fragmentation: --</div></div>
+      <div class="health-item"><div class="health-k">Receiver Link</div><div class="health-v" id="mhMcuOnline">--</div><div class="health-sub" id="mhIp">IP: --</div></div>
+      <div class="health-item"><div class="health-k">PC Status (Monitor)</div><div class="health-v" id="mhPcOnline">--</div><div class="health-sub">Live polling: 1s</div></div>
+    </div>
+    <div class="modal-footer"><span class="note" id="monHealthStatus" style="margin:0">Live polling: 1s</span><div style="display:flex;gap:8px"><button type="button" id="btnRefreshMonHealth" class="btn">Refresh Now</button><button type="button" id="btnDoneMonHealth" class="btn active">Close</button></div></div>
+  </div>
+</div>
 <div class="modal-backdrop" id="alertModal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="alertModalTitle">
     <div class="modal-header"><div class="modal-title" id="alertModalTitle"><span class="modal-title-badge" style="color:var(--yellow);border-color:var(--status-yellow-border);background:var(--status-yellow-bg)">!</span><span>System Alerts &amp; Fix Guide</span></div><button type="button" id="btnCloseAlert" class="btn" style="padding:5px 10px">&#10005;</button></div>
@@ -1093,7 +1118,7 @@ const $=id=>document.getElementById(id);
 const esc=v=>{const d=document.createElement('div');d.textContent=v;return d.innerHTML;};
 let current=null,currentView='card',currentMode='dark',currentFontSize='14px',isRefreshing=false,apiFailCount=0;
 let lastCardSig='',cardRefs=[],lastTableSig='',rowRefs=[];
-let lastPowerSeq=null,lastLocalPowerClickMs=0,externalPowerFeedbackTimer=null,knownMonitorIp='',healthTimer=null;
+let lastPowerSeq=null,lastLocalPowerClickMs=0,externalPowerFeedbackTimer=null,knownMonitorIp='',healthTimer=null,monHealthTimer=null;
 const SENSOR_FILTERS={power:'optPower',voltage:'optVoltage',temperature:'optTemp',fan:'optFan'};
 function num(v){if(v===null||v===undefined||v==='')return NaN;const r=Number(v);return Number.isFinite(r)?r:NaN;}
 function fmt(v){return Number.isFinite(v)?v.toFixed(2):'--';}
@@ -1343,7 +1368,48 @@ function closeHealthModal(){$('healthModal').hidden=true;clearInterval(healthTim
 $('btnOpenHealth').addEventListener('click',openHealthModal);$('btnCloseHealth').addEventListener('click',closeHealthModal);
 $('btnDoneHealth').addEventListener('click',closeHealthModal);$('btnRefreshHealth').addEventListener('click',fetchHealth);
 $('healthModal').addEventListener('click',e=>{if(e.target===$('healthModal'))closeHealthModal();});
-
+async function fetchMonHealth(){
+  const ip=knownMonitorIp;
+  setTextIfChanged($('mhIp'),'IP: '+(ip||'Not detected'));
+  if(!ip){
+    setTextIfChanged($('mhUptime'),'--');setTextIfChanged($('mhRssi'),'--');setTextIfChanged($('mhRssiQuality'),'--');
+    setTextIfChanged($('mhFreeHeap'),'--');setTextIfChanged($('mhMinHeap'),'Min Free: --');
+    setTextIfChanged($('mhMaxBlock'),'--');setTextIfChanged($('mhFrag'),'Fragmentation: --');
+    setTextIfChanged($('mhMcuOnline'),'NOT SEEN');setTextIfChanged($('mhPcOnline'),'--');
+    setTextIfChanged($('monHealthStatus'),'Waiting for Monitor to connect...');
+    return;
+  }
+  const ctrl=new AbortController(),t=setTimeout(()=>ctrl.abort(),2500);
+  try{
+    const res=await fetch(`http://${ip}/health`,{cache:'no-store',signal:ctrl.signal});
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    const h=await res.json();
+    setTextIfChanged($('mhUptime'),formatUptime(h.uptimeSec));
+    setTextIfChanged($('mhDevice'),'Device: '+(h.device||'ESP32-Monitor'));
+    const rssi=num(h.rssi);
+    setTextIfChanged($('mhRssi'),Number.isFinite(rssi)?`${rssi} dBm`:'--');
+    setTextIfChanged($('mhRssiQuality'),rssiLabel(rssi));
+    const fh=num(h.freeHeap),mfh=num(h.minFreeHeap),mb=num(h.maxAllocHeap);
+    setTextIfChanged($('mhFreeHeap'),Number.isFinite(fh)?`${fh.toLocaleString()} B`:'--');
+    setTextIfChanged($('mhMinHeap'),Number.isFinite(mfh)?`Min Free: ${mfh.toLocaleString()} B`:'Min Free: --');
+    setTextIfChanged($('mhMaxBlock'),Number.isFinite(mb)?`${mb.toLocaleString()} B`:'--');
+    setTextIfChanged($('mhFrag'),(Number.isFinite(fh)&&fh>0&&Number.isFinite(mb))?`Fragmentation: ${Math.max(0,Math.round(100-(mb*100/fh)))}%`:'Fragmentation: --');
+    const mcuEl=$('mhMcuOnline'),pcEl=$('mhPcOnline');
+    setTextIfChanged(mcuEl,h.mcuOnline?'ONLINE':'OFFLINE');
+    mcuEl.style.color=h.mcuOnline?'var(--green)':'var(--red)';
+    setTextIfChanged(pcEl,h.pcOnline?'PC ONLINE':'PC OFFLINE');
+    pcEl.style.color=h.pcOnline?'var(--green)':'var(--yellow)';
+    setTextIfChanged($('monHealthStatus'),'Updated: '+new Date().toLocaleTimeString());
+  }catch(err){
+    setTextIfChanged($('mhMcuOnline'),'UNREACHABLE');$('mhMcuOnline').style.color='var(--red)';
+    setTextIfChanged($('monHealthStatus'),'Monitor offline: '+(err.name==='AbortError'?'Timeout':err.message));
+  }finally{clearTimeout(t);}
+}
+function openMonHealthModal(){$('monHealthModal').hidden=false;fetchMonHealth();clearInterval(monHealthTimer);monHealthTimer=setInterval(()=>{if(!$('monHealthModal').hidden&&!document.hidden)fetchMonHealth();},1000);}
+function closeMonHealthModal(){$('monHealthModal').hidden=true;clearInterval(monHealthTimer);monHealthTimer=null;}
+$('btnOpenMonHealth').addEventListener('click',openMonHealthModal);$('btnCloseMonHealth').addEventListener('click',closeMonHealthModal);
+$('btnDoneMonHealth').addEventListener('click',closeMonHealthModal);$('btnRefreshMonHealth').addEventListener('click',fetchMonHealth);
+$('monHealthModal').addEventListener('click',e=>{if(e.target===$('monHealthModal'))closeMonHealthModal();});
 const ERR_DICT={
   1:['Watchdog / Exception / Brownout','ESP32 rebooted unexpectedly.','Check 5V power supply (add 470uF capacitor on VIN/GND) or wiring.'],
   2:['Receiver Wi-Fi Dropped','ESP32 lost connection to the router.','Check 2.4GHz Wi-Fi signal strength or router stability.'],
@@ -1420,6 +1486,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
     if(!$('appearanceModal').hidden)closeAppearance();
     if(!$('healthModal').hidden)closeHealthModal();
+    if(!$('monHealthModal').hidden)closeMonHealthModal();
     if(!$('alertModal').hidden)$('alertModal').hidden=true;
   }
 });
@@ -1645,12 +1712,15 @@ void handleData() {
   pcDoc.garbageCollect();
   if (server.hasArg("plain")) {
     const String& body = server.arg("plain");
-    if (body.length() > 9500) {
+    size_t len = body.length();
+    if (len >= sizeof(rxInBuf)) {
       pushEvent(ERR_RX_PAYLOAD_503);
       server.send(413, "application/json", "{\"ok\":false,\"error\":\"Payload too large\"}");
       return;
     }
-    err = deserializeJson(pcDoc, body.c_str(), body.length());
+    memcpy(rxInBuf, body.c_str(), len);
+    rxInBuf[len] = '\0';
+    err = deserializeJson(pcDoc, rxInBuf, len);
   } else {
     err = deserializeJson(pcDoc, client);
   }
@@ -2000,11 +2070,11 @@ void onWifiDiagEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   }
 }
 bool connectWiFi() {
+  WiFi.persistent(false); // Prevent Flash NVS writes on reconnect loops
   if (!wifiEventHooked) {
     WiFi.onEvent(onWifiDiagEvent);
     wifiEventHooked = true;
   }
-  // Preserve cached PMK credentials in NVS for fast WPA2 4-way handshake
   WiFi.disconnect(false, false);
   delay(100);
   WiFi.mode(WIFI_STA);
@@ -2021,7 +2091,7 @@ bool connectWiFi() {
   int64_t startMs = nowMs();
   while (WiFi.status() != WL_CONNECTED && (nowMs() - startMs) < 20000LL) {
     delay(300);
-    esp_task_wdt_reset();
+    safeWdtReset();
     Serial.print('.');
   }
   Serial.println();
@@ -2059,6 +2129,7 @@ void systemWatchdog() {
   if (Update.isRunning()) return;
   static int64_t lastCheckMs = 0;
   static int64_t wifiLostSinceMs = -1;
+  static uint8_t wifiRetryStage = 0;
   static uint8_t lowHeapCount = 0;
   static bool wasPcOffline = false;
   int64_t now = nowMs();
@@ -2067,12 +2138,20 @@ void systemWatchdog() {
   if (WiFi.status() != WL_CONNECTED) {
     if (wifiLostSinceMs < 0) {
       wifiLostSinceMs = now;
+      wifiRetryStage = 0;
       pushEvent(ERR_RX_WIFI_DROP);
       Serial.println(F("[WDT] Wi-Fi lost, waiting auto-reconnect..."));
-    } else if ((now - wifiLostSinceMs) >= 60000LL && (now - wifiLostSinceMs) < 66000LL) {
-      Serial.println(F("[WDT] Wi-Fi down 60s -> forcing reconnect"));
-      WiFi.disconnect(false);
+    } else if ((now - wifiLostSinceMs) >= 60000LL && wifiRetryStage == 0) {
+      wifiRetryStage = 1;
+      Serial.println(F("[WDT] Wi-Fi down 60s -> reconnect"));
       WiFi.reconnect();
+    } else if ((now - wifiLostSinceMs) >= 120000LL && wifiRetryStage == 1) {
+      wifiRetryStage = 2;
+      Serial.println(F("[WDT] Wi-Fi down 120s -> deep reconnect #2"));
+      WiFi.disconnect(false, false);
+      delay(50);
+      WiFi.config(local_IP, gateway, subnet, primaryDNS);
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
     } else if ((now - wifiLostSinceMs) >= 180000LL) {
       Serial.println(F("[WDT] Wi-Fi dead 3m -> restarting ESP32"));
       delay(100);
@@ -2080,6 +2159,7 @@ void systemWatchdog() {
     }
   } else {
     wifiLostSinceMs = -1;
+    wifiRetryStage = 0;
   }
   if (ESP.getMaxAllocHeap() < 16384) {
     lowHeapCount++;
@@ -2100,6 +2180,18 @@ void systemWatchdog() {
     pushEvent(ERR_PC_OFFLINE);
   } else if (!pcStale && lastPcDataMs >= 0) {
     wasPcOffline = false;
+  }
+  if (getUptimeSeconds() >= 30ULL * 86400ULL) {
+    bool pcIdle = (lastPcDataMs < 0) || ((now - lastPcDataMs) > 600000LL);
+    bool relayIdle = false;
+    portENTER_CRITICAL(&cmdMux);
+    relayIdle = !pulseActive && (pendingCommands == 0);
+    portEXIT_CRITICAL(&cmdMux);
+    if (pcIdle && relayIdle) {
+      Serial.println(F("[MAINT] 30-day scheduled clean reboot"));
+      delay(100);
+      ESP.restart();
+    }
   }
 }
 // SETUP
@@ -2131,7 +2223,7 @@ void setup() {
     Serial.println(F("Wi-Fi failed at boot. Cooling down 20s before restart..."));
     for (int i = 0; i < 20; i++) {
       delay(1000);
-      esp_task_wdt_reset();
+      safeWdtReset();
     }
     ESP.restart();
   }
@@ -2264,12 +2356,28 @@ void setup() {
   });
   server.on("/update", HTTP_POST,
     []() {
-      bool authed = (server.header("X-OTA-Pass") == WEB_AUTH_PASS);
+      int64_t now = nowMs();
       server.sendHeader("Connection", "close");
+      if (now < loginLockUntilMs) {
+        server.send(429, "application/json", "{\"ok\":false,\"error\":\"Too many failed attempts. Locked 15s!\"}");
+        return;
+      }
+      bool authed = (server.header("X-OTA-Pass") == WEB_AUTH_PASS);
       if (!authed) {
+        char tag[32];
+        buildClientTag(tag, sizeof(tag));
+        loginFailCount++;
+        if (loginFailCount >= 5) {
+          loginFailCount = 0;
+          loginLockUntilMs = now + 15000LL;
+          pushEvent(ERR_AUTH_BRUTE_5X, tag);
+          server.send(429, "application/json", "{\"ok\":false,\"error\":\"Wrong password 5x! Locked 15s.\"}");
+          return;
+        }
         server.send(401, "application/json", "{\"ok\":false,\"error\":\"Invalid password!\"}");
         return;
       }
+      loginFailCount = 0;
       bool ok = !Update.hasError();
       server.send(ok ? 200 : 500, "application/json",
         ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Flash write failed!\"}");
@@ -2283,17 +2391,19 @@ void setup() {
     []() {
       static bool otaAuthed = false;
       HTTPUpload& upload = server.upload();
-      esp_task_wdt_reset();
+      safeWdtReset();
       if (upload.status == UPLOAD_FILE_START) {
-        otaAuthed = (server.header("X-OTA-Pass") == WEB_AUTH_PASS);
+        otaAuthed = (nowMs() >= loginLockUntilMs) && (server.header("X-OTA-Pass") == WEB_AUTH_PASS);
         if (!otaAuthed) return;
+        otaLastChunkMs = nowMs();
         lcdLine(0, "Web OTA");
         lcdLine(1, "Updating...");
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           Update.printError(Serial);
         }
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
+            } else if (upload.status == UPLOAD_FILE_WRITE) {
         if (otaAuthed && Update.isRunning()) {
+          otaLastChunkMs = nowMs();
           if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             Update.printError(Serial);
           }
@@ -2306,7 +2416,8 @@ void setup() {
         }
       } else if (upload.status == UPLOAD_FILE_ABORTED) {
         if (otaAuthed && Update.isRunning()) {
-          Update.end(false);
+          Update.abort();
+          showLcdPage();
         }
       }
       yield();
@@ -2353,6 +2464,11 @@ void loop() {
                   dbgRxLen, dbgRxValid ? "ACCEPTED" : "REJECTED");
   }
   server.handleClient();
+  if (Update.isRunning() && (nowMs() - otaLastChunkMs > 20000LL)) {
+    Update.abort();
+    showLcdPage();
+    Serial.println(F("[OTA] Timeout -> aborted"));
+  }
   if (!Update.isRunning()) {
     processOptoCommands();
     readBmp();

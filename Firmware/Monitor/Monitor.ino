@@ -22,6 +22,8 @@
 #include <sys/time.h>
 #include <math.h>
 #include <strings.h>
+#include <esp_task_wdt.h>
+static_assert(sizeof(time_t) >= 8, "Use ESP32 Board Core 3.x (64-bit time_t)!");
 #define DEBUG_TOUCH 0
 // CONFIGURATION
 const char* WIFI_SSID       = "YOUR_WIFI_SSID"; // Enter your wifi name
@@ -83,7 +85,8 @@ enum MonErrCode : uint8_t {
   MERR_MON_MCU_OFFLINE   = 100,
   MERR_MON_RTSS_OFFLINE  = 101,
   MERR_MON_OTA_NEW_DEV   = 102,
-  MERR_MON_OTA_FAIL_5    = 103
+  MERR_MON_OTA_FAIL_5    = 103,
+  MERR_MON_ABNORMAL_RST  = 104
 };
 struct AlertEventItem {
   uint8_t  code;
@@ -125,8 +128,10 @@ struct TelemetryData {
   uint8_t  rxEventCount = 0, monEventCount = 0;
   AlertEventItem rxEvents[MAX_RX_EVENTS];
   AlertEventItem monEvents[MAX_MON_EVENTS];
-  bool fetchEventsRequested = false;
-  bool clearEventsRequested = false;
+  bool     fetchEventsRequested = false;
+  bool     clearEventsRequested = false;
+  bool     localPowerSuppressActive = false;
+  uint32_t lastLocalPowerCmdMs = 0;
 };
 struct IconCacheEntry {
   int      pid = 0;
@@ -273,13 +278,19 @@ LGFX_Escreen lcd;
 Preferences prefs;
 WebServer monServer(80);
 volatile bool otaInProgress = false;
+volatile uint32_t otaLastMs = 0;
 TelemetryData sharedData;
 static TelemetryData uiSnap;
 SemaphoreHandle_t dataMutex = nullptr;
+SemaphoreHandle_t prefsMutex = nullptr;
 static IconCacheEntry* iconCache = nullptr;
 static uint8_t iconCacheCount = 0;
 static uint32_t iconLruCounter = 0;
-uint8_t  currentBrightness = 100;
+uint8_t  currentBrightness  = 100;
+uint8_t  actualBacklightPct = 100;
+bool     autoDimmed         = false;
+uint32_t lastTouchActivityMs = 0;
+uint32_t pcOfflineSinceMs    = 0;
 uint32_t accentRgb         = 0x45EB81;
 uint32_t mainBgRgb         = 0x060A13;
 uint32_t subBgRgb          = 0x151F30;
@@ -287,7 +298,7 @@ uint32_t fpsMetricMask     = 0x1FFFFUL;
 uint8_t  colorEditTarget   = 0;
 volatile uint8_t  activeTab           = TAB_LIVE;
 volatile bool     screenAsleep        = false;
-volatile uint32_t lastLocalPowerCmdMs = 0;
+static char       netJsonBuf[3072];
 uint32_t wakeIgnoreUntilMs = 0;
 bool     waitTouchRelease  = false;
 uint8_t  mcuFailCount      = 0;
@@ -336,7 +347,6 @@ void pushMonEvent(uint8_t code, const char* meta = nullptr) {
   sharedData.uiAlertSeq++;
   xSemaphoreGive(dataMutex);
 }
-
 void loadKnownOtaIps() {
   memset(knownOtaIps, 0, sizeof(knownOtaIps));
   knownOtaIpCount = constrain((int)prefs.getUChar("otaIpCnt", 0), 0, MAX_KNOWN_OTA_IPS);
@@ -360,24 +370,27 @@ void recordOtaSecurity(const String& clientIp, bool authed) {
       }
     }
     if (!found) {
-      if (knownOtaIpCount < MAX_KNOWN_OTA_IPS) {
-        strlcpy(knownOtaIps[knownOtaIpCount], clientIp.c_str(), sizeof(knownOtaIps[0]));
-        char key[12];
-        snprintf(key, sizeof(key), "otaIp%u", (unsigned)knownOtaIpCount);
-        prefs.putString(key, clientIp);
-        knownOtaIpCount++;
-        prefs.putUChar("otaIpCnt", knownOtaIpCount);
-      } else {
-        for (uint8_t i = 0; i < MAX_KNOWN_OTA_IPS - 1; i++) {
-          strcpy(knownOtaIps[i], knownOtaIps[i + 1]);
+      if (!prefsMutex || xSemaphoreTake(prefsMutex, portMAX_DELAY) == pdTRUE) {
+        if (knownOtaIpCount < MAX_KNOWN_OTA_IPS) {
+          strlcpy(knownOtaIps[knownOtaIpCount], clientIp.c_str(), sizeof(knownOtaIps[0]));
           char key[12];
-          snprintf(key, sizeof(key), "otaIp%u", (unsigned)i);
-          prefs.putString(key, knownOtaIps[i]);
+          snprintf(key, sizeof(key), "otaIp%u", (unsigned)knownOtaIpCount);
+          prefs.putString(key, clientIp);
+          knownOtaIpCount++;
+          prefs.putUChar("otaIpCnt", knownOtaIpCount);
+        } else {
+          for (uint8_t i = 0; i < MAX_KNOWN_OTA_IPS - 1; i++) {
+            strcpy(knownOtaIps[i], knownOtaIps[i + 1]);
+            char key[12];
+            snprintf(key, sizeof(key), "otaIp%u", (unsigned)i);
+            prefs.putString(key, knownOtaIps[i]);
+          }
+          strlcpy(knownOtaIps[MAX_KNOWN_OTA_IPS - 1], clientIp.c_str(), sizeof(knownOtaIps[0]));
+          char key[12];
+          snprintf(key, sizeof(key), "otaIp%u", (unsigned)(MAX_KNOWN_OTA_IPS - 1));
+          prefs.putString(key, clientIp);
         }
-        strlcpy(knownOtaIps[MAX_KNOWN_OTA_IPS - 1], clientIp.c_str(), sizeof(knownOtaIps[0]));
-        char key[12];
-        snprintf(key, sizeof(key), "otaIp%u", (unsigned)(MAX_KNOWN_OTA_IPS - 1));
-        prefs.putString(key, clientIp);
+        if (prefsMutex) xSemaphoreGive(prefsMutex);
       }
       pushMonEvent(MERR_MON_OTA_NEW_DEV, clientIp.c_str());
     }
@@ -454,30 +467,60 @@ void markMcuFail(bool wifiOk) {
     }
   }
 }
-bool fetchOnce(String& outPayload) {
+bool readHttpPayload(HTTPClient& http, char* buf, size_t bufSize) {
+  int expectedLen = http.getSize();
+  if (expectedLen == 0) {
+    buf[0] = '\0';
+    return true;
+  }
+  if (expectedLen > 0 && (size_t)expectedLen >= bufSize) {
+    return false;
+  }
+  WiFiClient* stream = http.getStreamPtr();
+  if (!stream) return false;
+  size_t total = 0;
+  uint32_t t0 = millis();
+  uint32_t lastDataMs = t0;
+  while (total < bufSize - 1) {
+    int avail = stream->available();
+    if (avail > 0) {
+      size_t toRead = min((size_t)avail, (bufSize - 1) - total);
+      size_t got = stream->readBytes((uint8_t*)(buf + total), toRead);
+      total += got;
+      lastDataMs = millis();
+      if (expectedLen > 0 && (int)total >= expectedLen) break;
+    } else {
+      if (!http.connected()) break;
+      if ((millis() - lastDataMs >= 2000) || (millis() - t0 >= 3000)) break;
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+  }
+  buf[total] = '\0';
+  if (expectedLen > 0 && (int)total != expectedLen) return false;
+  return (total > 0);
+}
+bool fetchOnce(char* buf, size_t bufSize) {
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(2000); http.setTimeout(3000);
+  http.setConnectTimeout(800); http.setTimeout(2500);
   http.begin(API_URL);
   int httpCode = http.GET();
   if (httpCode != HTTP_CODE_OK) { http.end(); return false; }
-  int expectedLen = http.getSize();
-  outPayload = http.getString(); http.end();
-  if (expectedLen > 0 && (int)outPayload.length() != expectedLen) return false;
-  return true;
+  bool ok = readHttpPayload(http, buf, bufSize);
+  http.end();
+  return ok;
 }
 bool fetchData() {
   static uint8_t pcFailCount = 0;
   if (WiFi.status() != WL_CONNECTED) { markMcuFail(false); return false; }
-  String payload;
   uint32_t t0 = millis();
-  bool ok = fetchOnce(payload);
-  if (!ok && (millis() - t0 < 2200)) {
+  bool ok = fetchOnce(netJsonBuf, sizeof(netJsonBuf));
+  if (!ok && (millis() - t0 < 1500)) {
     vTaskDelay(pdMS_TO_TICKS(150));
-    if (WiFi.status() == WL_CONNECTED) ok = fetchOnce(payload);
+    if (WiFi.status() == WL_CONNECTED) ok = fetchOnce(netJsonBuf, sizeof(netJsonBuf));
   }
   if (!ok) { markMcuFail(true); return false; }
   JsonDocument doc;
-  if (deserializeJson(doc, payload)) { markMcuFail(true); return false; }
+  if (deserializeJson(doc, netJsonBuf)) { markMcuFail(true); return false; }
   mcuFailCount = 0;
   wasMcuDown = false;
   float newCase  = findRootValue(doc, "ambientTempC");
@@ -518,7 +561,12 @@ bool fetchData() {
         lastKnownPowerSeq = pSeq;
       } else if (pSeq != lastKnownPowerSeq) {
         lastKnownPowerSeq = pSeq;
-        if (millis() - lastLocalPowerCmdMs > 3000) {
+        bool suppress = false;
+        if (sharedData.localPowerSuppressActive) {
+          if ((uint32_t)(millis() - sharedData.lastLocalPowerCmdMs) <= 3000UL) suppress = true;
+          else sharedData.localPowerSuppressActive = false;
+        }
+        if (!suppress) {
           sharedData.powerCmdResult = CMD_OK;
           sharedData.powerCmdSeq++;
         }
@@ -543,12 +591,14 @@ bool fetchData() {
 void fetchRxEvents() {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(1500); http.setTimeout(2500);
+  http.setConnectTimeout(800); http.setTimeout(2500);
   http.begin(EVENTS_URL);
   if (http.GET() != HTTP_CODE_OK) { http.end(); return; }
-  String payload = http.getString(); http.end();
+  bool ok = readHttpPayload(http, netJsonBuf, sizeof(netJsonBuf));
+  http.end();
+  if (!ok) return;
   JsonDocument doc;
-  if (deserializeJson(doc, payload)) return;
+  if (deserializeJson(doc, netJsonBuf)) return;
   JsonArray arr = doc["events"].as<JsonArray>();
   if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
     sharedData.rxErrUnread = doc["unread"] | sharedData.rxErrUnread;
@@ -560,7 +610,6 @@ void fetchRxEvents() {
         item.code   = (uint8_t)(o["c"] | 0);
         item.count  = (uint8_t)(o["n"] | 1);
         item.agoSec = (uint32_t)(o["ago"] | 0);
-        // Receiver sends device info under "d"
         const char* m = o["d"] | (o["ip"] | (o["m"] | ""));
         strlcpy(item.meta, m, sizeof(item.meta));
       }
@@ -570,11 +619,10 @@ void fetchRxEvents() {
     xSemaphoreGive(dataMutex);
   }
 }
-
 void clearRxEvents() {
   if (WiFi.status() != WL_CONNECTED) return;
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(1500); http.setTimeout(2000);
+  http.setConnectTimeout(800); http.setTimeout(2000);
   http.begin(EVENTS_CLR_URL);
   http.POST("");
   http.end();
@@ -582,12 +630,12 @@ void clearRxEvents() {
 bool fetchRtssData() {
   static bool rtssEverPolled = false;
   static uint8_t rtssFailCount = 0;
+  static uint32_t rtssDownSinceMs = 0;
   auto markRtssFail = [&]() {
     if (rtssFailCount < 255) rtssFailCount++;
     if (rtssFailCount >= 3) {
       bool pcStableUp = false;
       if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
-        // Only raise RTSS offline alert if PC has been online >= 10s with fresh telemetry
         pcStableUp = sharedData.mcuOnline && sharedData.pcOnline &&
                      (sharedData.pcOnlineSinceMs != 0) &&
                      (millis() - sharedData.pcOnlineSinceMs >= 10000) &&
@@ -598,22 +646,32 @@ bool fetchRtssData() {
         }
         xSemaphoreGive(dataMutex);
       }
-      if (pcStableUp && !wasRtssDown) {
-        wasRtssDown = true;
-        pushMonEvent(MERR_MON_RTSS_OFFLINE);
+      if (pcStableUp) {
+        if (rtssDownSinceMs == 0) rtssDownSinceMs = millis();
+        if ((millis() - rtssDownSinceMs >= 12000) && !wasRtssDown) {
+          wasRtssDown = true;
+          pushMonEvent(MERR_MON_RTSS_OFFLINE);
+        }
+      } else {
+        rtssDownSinceMs = 0;
       }
     }
   };
   if (WiFi.status() != WL_CONNECTED) { markRtssFail(); return false; }
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(1200); http.setTimeout(1500);
-  http.begin(String(RTSS_PC_URL) + "/fps");
+  http.setConnectTimeout(800); http.setTimeout(1500);
+  char url[64];
+  snprintf(url, sizeof(url), "%s/fps", RTSS_PC_URL);
+  http.begin(url);
   if (http.GET() != HTTP_CODE_OK) { http.end(); markRtssFail(); return false; }
-  String payload = http.getString(); http.end();
+  bool ok = readHttpPayload(http, netJsonBuf, sizeof(netJsonBuf));
+  http.end();
+  if (!ok) { markRtssFail(); return false; }
   JsonDocument doc;
-  if (deserializeJson(doc, payload)) { markRtssFail(); return false; }
+  if (deserializeJson(doc, netJsonBuf)) { markRtssFail(); return false; }
   rtssEverPolled = true;
   rtssFailCount = 0;
+  rtssDownSinceMs = 0;
   wasRtssDown = false;
   bool rtssOk = doc["rtss"] | false;
   float cpuL  = doc["cpu"].isNull()    ? NAN : doc["cpu"].as<float>();
@@ -695,8 +753,10 @@ void fetchGameIconIfNeeded() {
   }
   if (targetPid <= 0) return;
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(1200); http.setTimeout(2000);
-  http.begin(String(RTSS_PC_URL) + "/icon?pid=" + String(targetPid));
+  http.setConnectTimeout(800); http.setTimeout(2000);
+  char url[72];
+  snprintf(url, sizeof(url), "%s/icon?pid=%d", RTSS_PC_URL, targetPid);
+  http.begin(url);
   int code = http.GET();
   if (code <= 0) { http.end(); lastIconNetErrMs = millis(); return; }
   lastIconNetErrMs = 0;
@@ -722,7 +782,10 @@ void fetchGameIconIfNeeded() {
   http.end();
   if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
     int slot = -1;
-    for (int i = 0; i < iconCacheCount; i++) if (iconCache[i].pid == 0 || iconCache[i].pid == targetPid) { slot = i; break; }
+    for (int i = 0; i < iconCacheCount; i++) if (iconCache[i].pid == targetPid) { slot = i; break; }
+    if (slot < 0) {
+      for (int i = 0; i < iconCacheCount; i++) if (iconCache[i].pid == 0) { slot = i; break; }
+    }
     if (slot < 0) {
       for (int i = 0; i < iconCacheCount; i++) {
         bool stillRunning = false;
@@ -745,7 +808,7 @@ void fetchGameIconIfNeeded() {
 bool sendPcPowerCommand() {
   if (WiFi.status() != WL_CONNECTED) return false;
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(2500); http.setTimeout(2500);
+  http.setConnectTimeout(1500); http.setTimeout(2500);
   http.begin(POWER_URL); http.addHeader("Content-Type", "application/json");
   int code = http.POST("{\"press\":true}"); http.end();
   return (code == 202 || code == 200);
@@ -753,13 +816,15 @@ bool sendPcPowerCommand() {
 bool sendLcdControlCommand(bool targetState, bool* outEnabled) {
   if (WiFi.status() != WL_CONNECTED) return false;
   HTTPClient http; http.useHTTP10(true); http.setReuse(false);
-  http.setConnectTimeout(2500); http.setTimeout(2500);
+  http.setConnectTimeout(1500); http.setTimeout(2500);
   http.begin(LCD_CONTROL_URL); http.addHeader("Content-Type", "application/json");
   int code = http.POST(targetState ? "{\"enabled\":true}" : "{\"enabled\":false}");
   if (code != HTTP_CODE_OK) { http.end(); return false; }
-  String payload = http.getString(); http.end();
+  bool ok = readHttpPayload(http, netJsonBuf, sizeof(netJsonBuf));
+  http.end();
+  if (!ok) return false;
   JsonDocument doc;
-  if (deserializeJson(doc, payload) || !(doc["ok"] | false) || !doc["lcdEnabled"].is<bool>()) return false;
+  if (deserializeJson(doc, netJsonBuf) || !(doc["ok"] | false) || !doc["lcdEnabled"].is<bool>()) return false;
   *outEnabled = doc["lcdEnabled"].as<bool>();
   return true;
 }
@@ -776,13 +841,14 @@ void setupMonitorWebServer() {
   monServer.on("/health", HTTP_GET, []() {
     bool mcuOk = false, pcOk = false;
     if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(20)) == pdTRUE) { mcuOk = sharedData.mcuOnline; pcOk = sharedData.pcOnline; xSemaphoreGive(dataMutex); }
-    char buf[220];
+    char buf[290];
     snprintf(buf, sizeof(buf),
       "{\"ok\":true,\"device\":\"ESP32-Monitor\",\"uptimeSec\":%llu,\"rssi\":%d,"
-      "\"freeHeap\":%u,\"minFreeHeap\":%u,\"mcuOnline\":%s,\"pcOnline\":%s}",
+      "\"freeHeap\":%u,\"minFreeHeap\":%u,\"maxAllocHeap\":%u,\"resetReason\":%d,"
+      "\"mcuOnline\":%s,\"pcOnline\":%s}",
       (unsigned long long)getUptimeSeconds(), WiFi.RSSI(),
-      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
-      mcuOk ? "true" : "false", pcOk ? "true" : "false");
+      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+      (int)esp_reset_reason(), mcuOk ? "true" : "false", pcOk ? "true" : "false");
     monServer.sendHeader("Cache-Control", "no-store");
     monServer.sendHeader("Access-Control-Allow-Origin", "*");
     monServer.send(200, "application/json", buf);
@@ -805,16 +871,17 @@ void setupMonitorWebServer() {
         return;
       }
       bool ok = !Update.hasError();
-    if (ok) {
-      monServer.send(200, "application/json", "{\"ok\":true}");
-    } else {
-      char errBuf[96];
-      snprintf(errBuf, sizeof(errBuf), "{\"ok\":false,\"error\":\"%s (free=%u)\"}",
-               Update.errorString(), (unsigned)ESP.getFreeSketchSpace());
-      monServer.send(500, "application/json", errBuf);
-    }
-      otaInProgress = false;
-      if (ok) { delay(400); ESP.restart(); }
+      if (ok) {
+        monServer.send(200, "application/json", "{\"ok\":true}");
+        delay(400);
+        ESP.restart();
+      } else {
+        otaInProgress = false;
+        char errBuf[96];
+        snprintf(errBuf, sizeof(errBuf), "{\"ok\":false,\"error\":\"%s (free=%u)\"}",
+                 Update.errorString(), (unsigned)ESP.getFreeSketchSpace());
+        monServer.send(500, "application/json", errBuf);
+      }
     },
     []() {
       HTTPUpload& upload = monServer.upload();
@@ -825,10 +892,17 @@ void setupMonitorWebServer() {
                           (!monServer.hasHeader("X-OTA-User") || monServer.header("X-OTA-User") == OTA_USER);
         recordOtaSecurity(clientIp, otaUploadAuthed);
         if (!otaUploadAuthed) return;
-        otaInProgress = true;
         Serial.printf("Monitor OTA Start: %s from %s\n", upload.filename.c_str(), clientIp.c_str());
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
+        if (Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          otaLastMs = millis();
+          otaInProgress = true;
+        } else {
+          otaInProgress = false;
+          Update.printError(Serial);
+        }
       } else if (upload.status == UPLOAD_FILE_WRITE) {
+        otaLastMs = millis();
+        esp_task_wdt_reset();
         if (otaUploadAuthed && Update.isRunning()) {
           if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) Update.printError(Serial);
         }
@@ -837,21 +911,41 @@ void setupMonitorWebServer() {
           if (Update.end(true)) Serial.printf("Monitor OTA Success: %u bytes\n", (unsigned)upload.totalSize);
           else Update.printError(Serial);
         }
-        otaInProgress = false;
+        if (Update.hasError() || !otaUploadAuthed) otaInProgress = false;
       } else if (upload.status == UPLOAD_FILE_ABORTED) {
         if (otaUploadAuthed) Update.abort();
         otaInProgress = false;
+        otaUploadStarted = false;
         Serial.println("Monitor OTA Aborted");
       }
     }
   );
   monServer.begin();
 }
+void webServerTask(void* param) {
+  esp_task_wdt_add(NULL);
+  while (true) {
+    esp_task_wdt_reset();
+    if (WiFi.status() == WL_CONNECTED) {
+      monServer.handleClient();
+    }
+    if (otaInProgress && (uint32_t)(millis() - otaLastMs) > 20000UL) {
+      if (Update.isRunning()) Update.abort();
+      otaInProgress = false;
+      otaUploadStarted = false;
+      Serial.println(F("Monitor OTA Timeout -> aborted"));
+    }
+    vTaskDelay(pdMS_TO_TICKS(otaInProgress ? 1 : 10));
+  }
+}
 void networkTask(void* param) {
-  uint32_t lastWiFiCheck = 0, wifiLostSince = 0;
+  esp_task_wdt_add(NULL);
+  uint32_t lastWiFiCheck = 0, wifiLostSince = 0, lowHeapSinceMs = 0;
   uint32_t lastFetch = 0, lastRtssFetch = 0, ntpStartMs = 0, lastHttpTimeTry = 0;
+  uint8_t  wifiRetryCnt = 0;
   bool firstFetch = true, firstRtssFetch = true;
   bool ntpStarted = false, rtssBridgeUp = false, serverStarted = false;
+  WiFi.persistent(false);
   WiFi.disconnect(false, false);
   delay(80);
   WiFi.mode(WIFI_STA);
@@ -861,19 +955,21 @@ void networkTask(void* param) {
   WiFi.config(local_IP, gateway, subnet, primaryDNS);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   while (true) {
+    esp_task_wdt_reset();
     uint32_t now = millis();
     getUptimeSeconds();
     bool wifiOk = (WiFi.status() == WL_CONNECTED);
     if (wifiOk) {
       wifiLostSince = 0;
+      wifiRetryCnt = 0;
       if (!serverStarted) {
         serverStarted = true;
         esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
         setupMonitorWebServer();
+        xTaskCreatePinnedToCore(webServerTask, "WebTask", 8192, NULL, 1, NULL, 0);
         Serial.printf("Monitor IP: %s | FreeHeap: %u\n", WiFi.localIP().toString().c_str(), (unsigned)ESP.getFreeHeap());
       }
-      monServer.handleClient();
-      if (otaInProgress) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
+      if (otaInProgress) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
       if (!ntpStarted) {
         ntpStarted = true; ntpStartMs = now;
         configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, "time.google.com", "time.cloudflare.com", "vn.pool.ntp.org");
@@ -889,6 +985,17 @@ void networkTask(void* param) {
         vTaskDelay(pdMS_TO_TICKS(100));
         ESP.restart();
       }
+    }
+    if (!otaInProgress && (ESP.getMaxAllocHeap() < 10240 || ESP.getFreeHeap() < 20480)) {
+      if (lowHeapSinceMs == 0) lowHeapSinceMs = now;
+      else if (now - lowHeapSinceMs >= 60000UL) {
+        Serial.printf("[WDT] Low/frag heap (free=%u maxBlk=%u) -> restarting\n",
+                      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+        vTaskDelay(pdMS_TO_TICKS(100));
+        ESP.restart();
+      }
+    } else {
+      lowHeapSinceMs = 0;
     }
     if (xSemaphoreTake(dataMutex, portMAX_DELAY)) { sharedData.wifiConnected = wifiOk; xSemaphoreGive(dataMutex); }
     bool doPower = false, doLcd = false, lcdTarget = false, doFetchEv = false, doClearEv = false;
@@ -914,11 +1021,31 @@ void networkTask(void* param) {
     }
     if (doClearEv) { clearRxEvents(); fetchRxEvents(); }
     else if (doFetchEv) { fetchRxEvents(); }
-
-    if (!wifiOk && (now - lastWiFiCheck >= WIFI_RETRY_INTERVAL)) { lastWiFiCheck = now; WiFi.reconnect(); }
-    if (wifiOk && (firstFetch || (now - lastFetch >= REFRESH_INTERVAL))) { firstFetch = false; lastFetch = now; fetchData(); }
+    esp_task_wdt_reset();
+    if (!wifiOk && (now - lastWiFiCheck >= WIFI_RETRY_INTERVAL)) {
+      lastWiFiCheck = now;
+      wifiRetryCnt++;
+      if (wifiRetryCnt >= 4) {
+        wifiRetryCnt = 0;
+        WiFi.disconnect(false, false);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        WiFi.config(local_IP, gateway, subnet, primaryDNS);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+      } else {
+        WiFi.reconnect();
+      }
+    }
+    if (wifiOk && (firstFetch || (now - lastFetch >= REFRESH_INTERVAL))) {
+      firstFetch = false; lastFetch = now;
+      fetchData();
+      esp_task_wdt_reset();
+    }
     uint32_t rtssInt = !rtssBridgeUp ? 5000 : ((activeTab == TAB_FPS && !screenAsleep) ? 600 : 2000);
-    if (wifiOk && (firstRtssFetch || (now - lastRtssFetch >= rtssInt))) { firstRtssFetch = false; lastRtssFetch = now; rtssBridgeUp = fetchRtssData(); }
+    if (wifiOk && (firstRtssFetch || (now - lastRtssFetch >= rtssInt))) {
+      firstRtssFetch = false; lastRtssFetch = now;
+      rtssBridgeUp = fetchRtssData();
+      esp_task_wdt_reset();
+    }
     if (wifiOk && rtssBridgeUp && !screenAsleep) fetchGameIconIfNeeded();
     vTaskDelay(pdMS_TO_TICKS(25));
   }
@@ -1036,9 +1163,11 @@ static lv_style_t styleHeaderBtn, styleFpsTile, styleFpsTileTitle, styleFpsTileV
 static lv_style_t styleFilterOn, styleFilterOff, styleModalOverlay, styleModalDlg;
 static lv_style_t styleModalBtn, styleSwatchBtn, styleSliderMain, styleSliderInd, styleSliderKnob;
 uint32_t lastRenderedSeq = 0, lastFpsSeq = 0, lastIconSeq = 0, lastPowerSeq = 0;
+uint32_t lastChartSampleSeq = 0, lastFpsChartSeq = 0;
 uint32_t powerFeedbackUntil = 0, lastLcdSeq = 0, lastLcdCmdSeq = 0, lcdFeedbackUntil = 0;
 uint32_t lastAlertSeq = 0;
-bool lcdSending = false, uiLcdKnown = false, uiLcdEnabled = true;
+bool powerSending = false, lcdSending = false, uiLcdKnown = false, uiLcdEnabled = true;
+inline uint32_t nonZeroDeadline(uint32_t t) { return (t == 0) ? 1 : t; }
 int lastConnState = -1;
 int selectedFpsPid = 0, lastChartGamePid = 0;
 uint16_t fpsChartMaxY = 120;
@@ -1058,6 +1187,7 @@ bool batEstCharging = false;
 int lastBatPctShown = -2, lastBatChgShown = -1;
 void setBacklightRaw(uint8_t pct) {
   pct = constrain((int)pct, 0, 100);
+  actualBacklightPct = pct;
   uint32_t duty = (pct == 0) ? 0 : (uint32_t)roundf(pct * 2.55f);
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcWrite(BACKLIGHT_PIN, duty);
@@ -1068,11 +1198,13 @@ void setBacklightRaw(uint8_t pct) {
 void applyBacklightPwm(uint8_t pct) {
   pct = constrain((int)pct, 5, 100);
   currentBrightness = pct;
-  if (!screenAsleep) setBacklightRaw(pct);
+  if (!screenAsleep) setBacklightRaw(autoDimmed ? min<uint8_t>(pct, 15) : pct);
 }
 void sleepScreen() { screenAsleep = true; setBacklightRaw(0); }
 void wakeScreen() {
   screenAsleep = false;
+  autoDimmed = false;
+  lastTouchActivityMs = millis();
   batResetOnWake = true;
   setBacklightRaw(currentBrightness);
   wakeIgnoreUntilMs = millis() + 280;
@@ -1106,6 +1238,11 @@ void my_touchpad_read(lv_indev_drv_t* indev_driver, lv_indev_data_t* data) {
     if (waitTouchRelease || ((int32_t)(now - wakeIgnoreUntilMs) < 0)) {
       lastPressed = false;
       data->state = LV_INDEV_STATE_REL; data->point.x = lastX; data->point.y = lastY; return;
+    }
+    lastTouchActivityMs = now;
+    if (autoDimmed) {
+      autoDimmed = false;
+      setBacklightRaw(currentBrightness);
     }
     tx = (uint16_t)constrain((int)tx, 0, 479); ty = (uint16_t)constrain((int)ty, 0, 319);
     if (lastPressed && abs((int)tx - (int)lastX) <= 3 && abs((int)ty - (int)lastY) <= 3) { tx = lastX; ty = lastY; }
@@ -1309,6 +1446,7 @@ const char* getErrTitle(uint8_t c) {
     case 101: return "RTSS Port 5055 Offline";
     case 102: return "Monitor OTA New Device";
     case 103: return "Monitor OTA Auth Fail (5x)";
+    case 104: return "Monitor Unexpected Reboot";
     default:  return "System Notice";
   }
 }
@@ -1329,6 +1467,7 @@ const char* getErrDesc(uint8_t c) {
     case 101: return "RivaTuner / RePOS FPS bridge on PC (.12:5055) stopped.";
     case 102: return "A new IP authenticated on Monitor /update.";
     case 103: return "5 consecutive failed OTA login attempts on Monitor.";
+    case 104: return "Monitor ESP32 restarted by WDT, panic or brownout.";
     default:  return "System alert event logged.";
   }
 }
@@ -1349,12 +1488,13 @@ const char* getErrFix(uint8_t c) {
     case 101: return "Note: Open RePOS & RTSS on PC (192.168.1.12).";
     case 102: return "Note: If unfamiliar, change OTA_PASS in Monitor.";
     case 103: return "Note: Inspect IP above & verify LAN security.";
+    case 104: return "Note: Check 5V PSU, decoupling capacitor & Wi-Fi heat.";
     default:  return "Note: Inspect Serial / Web Dashboard for details.";
   }
 }
 uint8_t getErrSeverity(uint8_t c) {
   if (c == 10 || c == 102) return 0;
-  if (c == 1 || c == 8 || c == 9 || c == 11 || c == 100 || c == 103) return 2;
+  if (c == 1 || c == 8 || c == 9 || c == 11 || c == 100 || c == 103 || c == 104) return 2;
   return 1;
 }
 void updateBellBadgeUI(uint16_t unread) {
@@ -1443,7 +1583,6 @@ int batteryVoltageToPercent(float v) {
   for (int i = 0; i < 9; i++) if (v >= vT[i + 1]) return (int)roundf(pT[i + 1] + (v - vT[i + 1]) / (vT[i] - vT[i + 1]) * (pT[i] - pT[i + 1]));
   return 0;
 }
-
 void renderBatteryVisual(int pct, bool charging) {
   if (pct < 0) {
     lv_obj_set_width(ui.batFill, 0);
@@ -1559,7 +1698,7 @@ void updateBattery() {
     float ratio = constrain((4.20f - batFilteredV) / 0.35f, 0.15f, 1.0f);
     vComp -= BAT_CHG_OFFSET_MAX * ratio;
   } else {
-    vComp += (currentBrightness / 100.0f) * BAT_LOAD_SAG_100PCT;
+    vComp += (actualBacklightPct / 100.0f) * BAT_LOAD_SAG_100PCT;
     cvFullSinceMs = 0;
   }
   int targetPct = batteryVoltageToPercent(vComp);
@@ -1573,10 +1712,11 @@ void updateBattery() {
       if (targetPct > 99) targetPct = 99;
     }
   }
-    if (!bootDone) return;
+  if (!bootDone) return;
   int nextPct = (lastBatPctShown < 0) ? targetPct : lastBatPctShown;
-  if (lastBatPctShown < 0|| snapOnLock) {
+  if (lastBatPctShown < 0 || snapOnLock) {
     nextPct = targetPct;
+    snapOnLock = false;
     lastPctStepMs = now;
   } else if (chgNow) {
     if (targetPct > lastBatPctShown && (now - lastPctStepMs >= 15000)) {
@@ -1765,29 +1905,23 @@ void applyThemePreviewToModal() {
   lv_color_t bg = themeBg(), brd = themeBorder(), val = themeVal(), mainBg = mainBgColor();
   uint32_t edited = getActiveEditedRgb();
   lv_color_t edCol = lv_color_hex(edited);
-
   lv_style_set_bg_color(&styleSliderMain, mainBg);
   lv_style_set_bg_color(&styleSliderInd, val);
   lv_style_set_border_color(&styleSliderKnob, val);
-  if (ui.brightSlider) lv_obj_invalidate(ui.brightSlider);
-  for (int i = 0; i < 3; i++) {
-    if (ui.rgbSliders[i]) lv_obj_invalidate(ui.rgbSliders[i]);
-  }
-
+  lv_obj_report_style_change(&styleSliderMain);
+  lv_obj_report_style_change(&styleSliderInd);
+  lv_obj_report_style_change(&styleSliderKnob);
   lv_obj_set_style_bg_color(ui.brightDlg, subBgColor(), 0);
   lv_obj_set_style_border_color(ui.brightDlg, brd, 0);
   lv_obj_set_style_text_color(ui.brightValLbl, val, 0);
   lv_obj_set_style_bg_color(ui.colorPreview, edCol, 0);
-
   char hbuf[10]; snprintf(hbuf, sizeof(hbuf), "#%06lX", (unsigned long)edited);
   lv_label_set_text(ui.previewHexLbl, hbuf);
   lv_obj_set_style_text_color(ui.previewHexLbl, autoContrastText(edited), 0);
-
   lv_obj_set_style_bg_color(ui.btnBrightDone, bg, 0);
   lv_obj_set_style_border_color(ui.btnBrightDone, brd, 0);
   lv_obj_set_style_text_color(ui.lblBrightDone, val, 0);
   lv_obj_set_style_bg_color(ui.btnThemeReset, mainBg, 0);
-
   lv_color_t tFg = autoContrastText(accentRgb);
   for (int i = 0; i < 3; i++) {
     bool sel = (colorEditTarget == i);
@@ -1818,6 +1952,10 @@ void applyThemeToUI() {
   lv_style_set_text_color(&styleFilterOn, val);
   lv_style_set_bg_color(&styleModalDlg, subBg);
   lv_style_set_border_color(&styleModalDlg, brd);
+  lv_obj_report_style_change(&styleFpsTile);
+  lv_obj_report_style_change(&styleFilterOff);
+  lv_obj_report_style_change(&styleFilterOn);
+  lv_obj_report_style_change(&styleModalDlg);
   lv_obj_set_style_bg_color(ui.iconBox, bg, 0);
   lv_obj_set_style_bg_color(ui.iconBox, brd, LV_STATE_PRESSED);
   lv_obj_set_style_border_color(ui.iconBox, brd, 0);
@@ -1843,38 +1981,54 @@ void applyThemeToUI() {
   lv_obj_set_style_text_color(lv_obj_get_child(ui.fpsBtnFilter, 0), val, 0);
   lv_chart_set_series_color(ui.fpsChart, ui.serFps, val);
   applyThemePreviewToModal();
-
   lv_mem_monitor_t mon;
   lv_mem_monitor(&mon);
   Serial.printf("[THEME] heap=%u lv_free=%u lv_used=%u%%\n",
                 (unsigned)ESP.getFreeHeap(), (unsigned)mon.free_size, (unsigned)mon.used_pct);
 }
 void saveThemeToPrefs() {
+  if (prefsMutex && xSemaphoreTake(prefsMutex, portMAX_DELAY) != pdTRUE) return;
   prefs.putUChar("bright", currentBrightness);
   prefs.putULong("accentRgb", accentRgb);
   prefs.putULong("mainBgRgb", mainBgRgb);
   prefs.putULong("subBgRgb", subBgRgb);
+  if (prefsMutex) xSemaphoreGive(prefsMutex);
 }
 void onTabClick(lv_event_t* e) {
   uint8_t tab = (uint8_t)(intptr_t)lv_event_get_user_data(e);
   if (tab <= TAB_FPS) {
+    if (activeTab == tab) return;
     switchTab(tab);
-    prefs.putUChar("activeTab", (uint8_t)activeTab);
+    if (!prefsMutex || xSemaphoreTake(prefsMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      prefs.putUChar("activeTab", (uint8_t)activeTab);
+      if (prefsMutex) xSemaphoreGive(prefsMutex);
+    }
     if (tab == TAB_FPS) lastFpsSeq = 0;
   }
 }
 void onSleepBtnClick(lv_event_t* e) { if (!screenAsleep) sleepScreen(); }
 void onPowerCancelClick(lv_event_t* e) {
-  if (ui.powerModal) { lv_obj_del_async(ui.powerModal); ui.powerModal = nullptr; ui.btnPowerConfirm = nullptr; lastRenderedSeq = 0; lastFpsSeq = 0; lastClockSec = -1; }
+  if (!ui.powerModal) return;
+  lv_obj_del_async(ui.powerModal);
+  ui.powerModal = nullptr; ui.btnPowerConfirm = nullptr;
+  lastRenderedSeq = 0; lastFpsSeq = 0; lastClockSec = -1;
 }
 void onPowerConfirmClick(lv_event_t* e) {
-  if (ui.powerModal) { lv_obj_del_async(ui.powerModal); ui.powerModal = nullptr; ui.btnPowerConfirm = nullptr; lastRenderedSeq = 0; lastFpsSeq = 0; lastClockSec = -1; }
-  lastLocalPowerCmdMs = millis();
+  if (!ui.powerModal) return;
+  lv_obj_del_async(ui.powerModal);
+  ui.powerModal = nullptr; ui.btnPowerConfirm = nullptr;
+  lastRenderedSeq = 0; lastFpsSeq = 0; lastClockSec = -1;
+  powerSending = true;
   setPowerBtnVisual(CMD_SENDING); powerFeedbackUntil = 0;
-  if (xSemaphoreTake(dataMutex, portMAX_DELAY)) { sharedData.powerCmdRequested = true; xSemaphoreGive(dataMutex); }
+  if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
+    sharedData.lastLocalPowerCmdMs = millis();
+    sharedData.localPowerSuppressActive = true;
+    sharedData.powerCmdRequested = true;
+    xSemaphoreGive(dataMutex);
+  }
 }
 void onPowerBtnClick(lv_event_t* e) {
-  if (ui.powerModal) return;
+  if (ui.powerModal || powerSending || powerFeedbackUntil != 0) return;
   ui.powerModal = lv_obj_create(lv_scr_act());
   if (!ui.powerModal) return;
   lv_obj_set_pos(ui.powerModal, 0, 0); lv_obj_set_size(ui.powerModal, 480, 320);
@@ -1925,14 +2079,16 @@ void populateAlertModalList() {
   uint8_t total = uiSnap.rxEventCount + uiSnap.monEventCount;
   if (total == 0) {
     lv_obj_t* ok = lv_label_create(ui.alertList);
+    if (!ok) return;
     lv_label_set_text(ok, LV_SYMBOL_OK "  All Clear. No system alerts logged.");
     lv_obj_set_style_text_font(ok, FONT_CARD, 0);
     lv_obj_set_style_text_color(ok, themeVal(), 0);
     return;
   }
   uint32_t nowSec = (uint32_t)getUptimeSeconds();
-  auto addRow = [&](uint8_t c, uint8_t n, uint32_t agoSec, const char* meta) {
+  auto addRow = [&](uint8_t c, uint8_t n, uint32_t agoSec, const char* meta) -> bool {
     lv_obj_t* row = lv_obj_create(ui.alertList);
+    if (!row) return false;
     lv_obj_set_size(row, 404, LV_SIZE_CONTENT);
     lv_obj_set_style_bg_color(row, mainBgColor(), 0);
     lv_obj_set_style_border_color(row, COL_BORDER_BASE, 0);
@@ -1950,32 +2106,41 @@ void populateAlertModalList() {
     uint8_t sev = getErrSeverity(c);
     lv_color_t titleCol = (sev == 0) ? lv_color_hex(0x60A5FA) : ((sev == 2) ? COL_CRIT_VAL : COL_WARN_VAL);
     lv_obj_t* l1 = lv_label_create(row);
-    lv_label_set_text(l1, tbuf);
-    lv_obj_set_style_text_font(l1, FONT_CARD, 0);
-    lv_obj_set_style_text_color(l1, titleCol, 0);
+    if (l1) {
+      lv_label_set_text(l1, tbuf);
+      lv_obj_set_style_text_font(l1, FONT_CARD, 0);
+      lv_obj_set_style_text_color(l1, titleCol, 0);
+    }
     lv_obj_t* lDesc = lv_label_create(row);
-    lv_label_set_text(lDesc, getErrDesc(c));
-    lv_obj_set_style_text_font(lDesc, FONT_SM, 0);
-    lv_obj_set_style_text_color(lDesc, COL_MUTED, 0);
+    if (lDesc) {
+      lv_label_set_text(lDesc, getErrDesc(c));
+      lv_obj_set_style_text_font(lDesc, FONT_SM, 0);
+      lv_obj_set_style_text_color(lDesc, COL_MUTED, 0);
+    }
     if (meta && meta[0] != '\0') {
       char mbuf[52];
       snprintf(mbuf, sizeof(mbuf), "Device: %s", meta);
       lv_obj_t* lDev = lv_label_create(row);
-      lv_label_set_text(lDev, mbuf);
-      lv_obj_set_style_text_font(lDev, FONT_SM, 0);
-      lv_obj_set_style_text_color(lDev, lv_color_hex(0x60A5FA), 0);
+      if (lDev) {
+        lv_label_set_text(lDev, mbuf);
+        lv_obj_set_style_text_font(lDev, FONT_SM, 0);
+        lv_obj_set_style_text_color(lDev, lv_color_hex(0x60A5FA), 0);
+      }
     }
     lv_obj_t* lFix = lv_label_create(row);
-    lv_label_set_text(lFix, getErrFix(c));
-    lv_obj_set_style_text_font(lFix, FONT_SM, 0);
-    lv_obj_set_style_text_color(lFix, themeVal(), 0);
+    if (lFix) {
+      lv_label_set_text(lFix, getErrFix(c));
+      lv_obj_set_style_text_font(lFix, FONT_SM, 0);
+      lv_obj_set_style_text_color(lFix, themeVal(), 0);
+    }
+    return true;
   };
   for (uint8_t i = 0; i < uiSnap.monEventCount; i++) {
     uint32_t ago = (nowSec >= uiSnap.monEvents[i].agoSec) ? (nowSec - uiSnap.monEvents[i].agoSec) : 0;
-    addRow(uiSnap.monEvents[i].code, uiSnap.monEvents[i].count, ago, uiSnap.monEvents[i].meta);
+    if (!addRow(uiSnap.monEvents[i].code, uiSnap.monEvents[i].count, ago, uiSnap.monEvents[i].meta)) return;
   }
   for (uint8_t i = 0; i < uiSnap.rxEventCount; i++) {
-    addRow(uiSnap.rxEvents[i].code, uiSnap.rxEvents[i].count, uiSnap.rxEvents[i].agoSec, uiSnap.rxEvents[i].meta);
+    if (!addRow(uiSnap.rxEvents[i].code, uiSnap.rxEvents[i].count, uiSnap.rxEvents[i].agoSec, uiSnap.rxEvents[i].meta)) return;
   }
 }
 void onAlertCloseClick(lv_event_t* e) {
@@ -1994,6 +2159,7 @@ void onAlertRefreshClick(lv_event_t* e) {
   }
 }
 void onAlertClearClick(lv_event_t* e) {
+  if (!ui.alertModal) return;
   if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
     sharedData.monErrUnread = 0;
     sharedData.rxErrUnread = 0;
@@ -2005,12 +2171,10 @@ void onAlertClearClick(lv_event_t* e) {
     xSemaphoreGive(dataMutex);
   }
   updateBellBadgeUI(0);
-  if (ui.alertModal) {
-    lv_obj_del_async(ui.alertModal);
-    ui.alertModal = nullptr; ui.alertList = nullptr;
-    ui.btnAlertRefresh = nullptr; ui.btnAlertClear = nullptr; ui.btnAlertClose = nullptr;
-    lastRenderedSeq = 0; lastFpsSeq = 0; lastClockSec = -1;
-  }
+  lv_obj_del_async(ui.alertModal);
+  ui.alertModal = nullptr; ui.alertList = nullptr;
+  ui.btnAlertRefresh = nullptr; ui.btnAlertClear = nullptr; ui.btnAlertClose = nullptr;
+  lastRenderedSeq = 0; lastFpsSeq = 0; lastClockSec = -1;
 }
 void onBellBtnClick(lv_event_t* e) {
   if (ui.alertModal) return;
@@ -2082,10 +2246,16 @@ void updateBrightnessLabel(uint8_t pct) {
   char buf[8]; snprintf(buf, sizeof(buf), "%u%%", pct); lv_label_set_text(ui.brightValLbl, buf);
 }
 void onBrightSliderChanged(lv_event_t* e) {
+  autoDimmed = false;
   uint8_t val = (uint8_t)lv_slider_get_value(ui.brightSlider);
   applyBacklightPwm(val); updateBrightnessLabel(val);
 }
-void onBrightSliderReleased(lv_event_t* e) { prefs.putUChar("bright", currentBrightness); }
+void onBrightSliderReleased(lv_event_t* e) {
+  if (!prefsMutex || xSemaphoreTake(prefsMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    prefs.putUChar("bright", currentBrightness);
+    if (prefsMutex) xSemaphoreGive(prefsMutex);
+  }
+}
 void onColorTargetClick(lv_event_t* e) {
   uint8_t idx = (uint8_t)(intptr_t)lv_event_get_user_data(e);
   if (idx > 2) return;
@@ -2267,7 +2437,10 @@ void onFpsFilterBtnClick(lv_event_t* e) {
 void onFpsFilterCloseClick(lv_event_t* e) {
   lv_obj_t* target = lv_event_get_target(e);
   if (ui.fpsFilterModal && (target == ui.fpsFilterModal || target == ui.btnFpsFilterDone)) {
-    prefs.putULong("fpsMask32", fpsMetricMask);
+    if (!prefsMutex || xSemaphoreTake(prefsMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      prefs.putULong("fpsMask32", fpsMetricMask);
+      if (prefsMutex) xSemaphoreGive(prefsMutex);
+    }
     applyFpsMetricLayout();
     lv_obj_del_async(ui.fpsFilterModal);
     ui.fpsFilterModal = nullptr; ui.btnFpsFilterDone = nullptr;
@@ -2681,7 +2854,7 @@ void updateSplash() {
   }
   if (bootCompleteMs != 0 && (now - bootCompleteMs >= 350)) {
     if (ui.pageSplash) { lv_obj_del_async(ui.pageSplash); ui.pageSplash = nullptr; ui.bootBar = nullptr; ui.bootStatusLbl = nullptr; }
-    bootDone = true; updateClock(); updateBattery(); gaugeSweepAtMs = now + 60;
+    bootDone = true; updateClock(); updateBattery(); gaugeSweepAtMs = nonZeroDeadline(now + 60);
   }
 }
 void updateFpsUI(bool iconUpdated) {
@@ -2776,11 +2949,13 @@ void updateFpsUI(bool iconUpdated) {
   else strcpy(buf, "--");
   lv_label_set_text(ui.fpsTileVals[15], buf);
   if (lastChartGamePid != g.pid) {
-    lastChartGamePid = g.pid; memset(fpsChartHist, 0, sizeof(fpsChartHist)); fpsChartHistIdx = 0; fpsChartMaxY = 120;
+    lastChartGamePid = g.pid; lastFpsChartSeq = 0;
+    memset(fpsChartHist, 0, sizeof(fpsChartHist)); fpsChartHistIdx = 0; fpsChartMaxY = 120;
     lv_chart_set_range(ui.fpsChart, LV_CHART_AXIS_PRIMARY_Y, 0, fpsChartMaxY);
     lv_chart_set_all_value(ui.fpsChart, ui.serFps, LV_CHART_POINT_NONE);
   }
-  if (isfinite(g.fps)) {
+  if (isfinite(g.fps) && snap.fpsSeq != lastFpsChartSeq) {
+    lastFpsChartSeq = snap.fpsSeq;
     fpsChartHist[fpsChartHistIdx] = g.fps; fpsChartHistIdx = (fpsChartHistIdx + 1) % 30;
     float peak = 0.0f; for (int i = 0; i < 30; i++) if (fpsChartHist[i] > peak) peak = fpsChartHist[i];
     uint16_t tm = (peak > 1000.0f) ? 1600 : ((peak > 480.0f) ? 1000 : ((peak > 240.0f) ? 480 : ((peak > 120.0f) ? 240 : 120)));
@@ -2794,28 +2969,31 @@ void updateUI() {
   if (powerFeedbackUntil != 0 && (int32_t)(now - powerFeedbackUntil) >= 0) { powerFeedbackUntil = 0; setPowerBtnVisual(CMD_IDLE); }
   if (lcdFeedbackUntil != 0 && (int32_t)(now - lcdFeedbackUntil) >= 0) { lcdFeedbackUntil = 0; if (!lcdSending) setLcdBtnVisual(CMD_IDLE, uiLcdKnown, uiLcdEnabled); }
   if (screenAsleep) return;
+  bool modalOpen = isAnyModalOpen();
   TelemetryData& snap = uiSnap;
   bool sChg = false, fChg = false, iChg = false, pChg = false, lChg = false, lcChg = false, aChg = false;
   if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
-  if (sharedData.sampleSeq   != lastRenderedSeq) { sChg = true;  lastRenderedSeq = sharedData.sampleSeq; }
-  if (sharedData.fpsSeq      != lastFpsSeq)      { fChg = true;  lastFpsSeq      = sharedData.fpsSeq; }
-  if (sharedData.iconSeq     != lastIconSeq)     { iChg = true;  lastIconSeq     = sharedData.iconSeq; }
-  if (sharedData.powerCmdSeq != lastPowerSeq)    { pChg = true;  lastPowerSeq    = sharedData.powerCmdSeq; }
-  if (sharedData.lcdSeq      != lastLcdSeq)      { lChg = true;  lastLcdSeq      = sharedData.lcdSeq; }
-  if (sharedData.lcdCmdSeq   != lastLcdCmdSeq)   { lcChg = true; lastLcdCmdSeq   = sharedData.lcdCmdSeq; }
-  if (sharedData.uiAlertSeq  != lastAlertSeq)    { aChg = true;  lastAlertSeq    = sharedData.uiAlertSeq; }
+  if (sharedData.uiAlertSeq != lastAlertSeq) { aChg = true; lastAlertSeq = sharedData.uiAlertSeq; }
+  if (!modalOpen) {
+    if (sharedData.sampleSeq   != lastRenderedSeq) { sChg = true;  lastRenderedSeq = sharedData.sampleSeq; }
+    if (sharedData.fpsSeq      != lastFpsSeq)      { fChg = true;  lastFpsSeq      = sharedData.fpsSeq; }
+    if (sharedData.iconSeq     != lastIconSeq)     { iChg = true;  lastIconSeq     = sharedData.iconSeq; }
+    if (sharedData.powerCmdSeq != lastPowerSeq)    { pChg = true;  lastPowerSeq    = sharedData.powerCmdSeq; }
+    if (sharedData.lcdSeq      != lastLcdSeq)      { lChg = true;  lastLcdSeq      = sharedData.lcdSeq; }
+    if (sharedData.lcdCmdSeq   != lastLcdCmdSeq)   { lcChg = true; lastLcdCmdSeq   = sharedData.lcdCmdSeq; }
+  }
   if (sChg || fChg || iChg || pChg || lChg || lcChg || aChg) snap = sharedData;
   xSemaphoreGive(dataMutex);
   if (aChg) {
     updateBellBadgeUI(snap.rxErrUnread + snap.monErrUnread);
     if (ui.alertModal && ui.alertList) populateAlertModalList();
   }
-  if (isAnyModalOpen()) return;
-  if (pChg)  { setPowerBtnVisual(snap.powerCmdResult); powerFeedbackUntil = now + 1800; }
+  if (modalOpen) return;
+  if (pChg)  { powerSending = false; setPowerBtnVisual(snap.powerCmdResult); powerFeedbackUntil = nonZeroDeadline(now + 1800); }
   if (lChg)  { uiLcdKnown = snap.lcdKnown; uiLcdEnabled = snap.lcdEnabled; if (!lcdSending && !lcdFeedbackUntil) setLcdBtnVisual(CMD_IDLE, uiLcdKnown, uiLcdEnabled); }
   if (lcChg) {
     lcdSending = false; uiLcdKnown = snap.lcdKnown; uiLcdEnabled = snap.lcdEnabled;
-    if (snap.lcdCmdResult == CMD_ERR) { setLcdBtnVisual(CMD_ERR, uiLcdKnown, uiLcdEnabled); lcdFeedbackUntil = now + 2500; }
+    if (snap.lcdCmdResult == CMD_ERR) { setLcdBtnVisual(CMD_ERR, uiLcdKnown, uiLcdEnabled); lcdFeedbackUntil = nonZeroDeadline(now + 2500); }
     else { lcdFeedbackUntil = 0; setLcdBtnVisual(CMD_IDLE, uiLcdKnown, uiLcdEnabled); }
   }
   if (fChg || iChg) updateFpsUI(iChg);
@@ -2834,12 +3012,29 @@ void updateUI() {
     updateGaugeCard(CARD_PWR,  snap.pcPower,  POWER_YELLOW,   POWER_RED);
   }
   char buf[32];
-  if (isfinite(snap.cpuTemp))  { snprintf(buf, sizeof(buf), "CPU: %.1f°C",  snap.cpuTemp);  lv_label_set_text(ui.legCpuLbl, buf);  lv_chart_set_next_value(ui.chart, ui.serCpu,  (lv_coord_t)roundf(snap.cpuTemp)); }
-  else                         { lv_label_set_text(ui.legCpuLbl, "CPU: --.-°C"); lv_chart_set_next_value(ui.chart, ui.serCpu, LV_CHART_POINT_NONE); }
-  if (isfinite(snap.gpuTemp))  { snprintf(buf, sizeof(buf), "GPU: %.1f°C",  snap.gpuTemp);  lv_label_set_text(ui.legGpuLbl, buf);  lv_chart_set_next_value(ui.chart, ui.serGpu,  (lv_coord_t)roundf(snap.gpuTemp)); }
-  else                         { lv_label_set_text(ui.legGpuLbl, "GPU: --.-°C"); lv_chart_set_next_value(ui.chart, ui.serGpu, LV_CHART_POINT_NONE); }
-  if (isfinite(snap.caseTemp)) { snprintf(buf, sizeof(buf), "Case: %.1f°C", snap.caseTemp); lv_label_set_text(ui.legCaseLbl, buf); lv_chart_set_next_value(ui.chart, ui.serCase, (lv_coord_t)roundf(snap.caseTemp)); }
-  else                         { lv_label_set_text(ui.legCaseLbl, "Case: --.-°C"); lv_chart_set_next_value(ui.chart, ui.serCase, LV_CHART_POINT_NONE); }
+  bool pushChart = (snap.sampleSeq != lastChartSampleSeq);
+  if (pushChart) lastChartSampleSeq = snap.sampleSeq;
+  if (isfinite(snap.cpuTemp))  {
+    snprintf(buf, sizeof(buf), "CPU: %.1f°C", snap.cpuTemp); lv_label_set_text(ui.legCpuLbl, buf);
+    if (pushChart) lv_chart_set_next_value(ui.chart, ui.serCpu, (lv_coord_t)roundf(snap.cpuTemp));
+  } else {
+    lv_label_set_text(ui.legCpuLbl, "CPU: --.-°C");
+    if (pushChart) lv_chart_set_next_value(ui.chart, ui.serCpu, LV_CHART_POINT_NONE);
+  }
+  if (isfinite(snap.gpuTemp))  {
+    snprintf(buf, sizeof(buf), "GPU: %.1f°C", snap.gpuTemp); lv_label_set_text(ui.legGpuLbl, buf);
+    if (pushChart) lv_chart_set_next_value(ui.chart, ui.serGpu, (lv_coord_t)roundf(snap.gpuTemp));
+  } else {
+    lv_label_set_text(ui.legGpuLbl, "GPU: --.-°C");
+    if (pushChart) lv_chart_set_next_value(ui.chart, ui.serGpu, LV_CHART_POINT_NONE);
+  }
+  if (isfinite(snap.caseTemp)) {
+    snprintf(buf, sizeof(buf), "Case: %.1f°C", snap.caseTemp); lv_label_set_text(ui.legCaseLbl, buf);
+    if (pushChart) lv_chart_set_next_value(ui.chart, ui.serCase, (lv_coord_t)roundf(snap.caseTemp));
+  } else {
+    lv_label_set_text(ui.legCaseLbl, "Case: --.-°C");
+    if (pushChart) lv_chart_set_next_value(ui.chart, ui.serCase, LV_CHART_POINT_NONE);
+  }
 }
 void setup() {
   Serial.begin(115200);
@@ -2897,18 +3092,98 @@ void setup() {
   bootStartMs = millis();
   buildUI();
   dataMutex = xSemaphoreCreateMutex();
+  prefsMutex = xSemaphoreCreateMutex();
+  lastTouchActivityMs = millis();
+  pcOfflineSinceMs    = millis();
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
+      rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT || rr == ESP_RST_BROWNOUT) {
+    char rbuf[24];
+    snprintf(rbuf, sizeof(rbuf), "Reset code: %d", (int)rr);
+    pushMonEvent(MERR_MON_ABNORMAL_RST, rbuf);
+  }
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t twdt_cfg = {
+    .timeout_ms = 30000,
+    .idle_core_mask = 0,
+    .trigger_panic = true
+  };
+  if (esp_task_wdt_reconfigure(&twdt_cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&twdt_cfg);
+  }
+#else
+  esp_task_wdt_init(30, true);
+#endif
+  esp_task_wdt_add(NULL);
   xTaskCreatePinnedToCore(networkTask, "NetTask", 10240, NULL, 1, NULL, 0);
 }
-void loop() {
-  if (otaInProgress) {
-    delay(2);
+void updateAutoDim() {
+  if (screenAsleep || !bootDone || isAnyModalOpen()) return;
+  uint32_t now = millis();
+  if ((uint32_t)(now - lastTouchActivityMs) >= 300000UL) {
+    lastTouchActivityMs = now - 300000UL;
+  }
+  if (lastConnState == 2) {
+    pcOfflineSinceMs = now;
+    if (autoDimmed) {
+      autoDimmed = false;
+      setBacklightRaw(currentBrightness);
+    }
     return;
   }
-  static uint32_t lastTickMs = 0; uint32_t now = millis();
+  if ((uint32_t)(now - pcOfflineSinceMs) >= 300000UL) {
+    pcOfflineSinceMs = now - 300000UL;
+  }
+  if (((uint32_t)(now - lastTouchActivityMs) < 300000UL) ||
+      ((uint32_t)(now - pcOfflineSinceMs) < 300000UL)) {
+    if (autoDimmed) {
+      autoDimmed = false;
+      setBacklightRaw(currentBrightness);
+    }
+    return;
+  }
+  if (!autoDimmed && currentBrightness > 15) {
+    autoDimmed = true;
+    setBacklightRaw(15);
+  }
+}
+void loop() {
+  esp_task_wdt_reset();
+  if (otaInProgress) {
+    delay(10);
+    return;
+  }
+  static uint32_t lastTickMs = 0, lastMaintChkMs = 0, lvLowHeapSinceMs = 0;
+  uint32_t now = millis();
   if (lastTickMs == 0) lastTickMs = now;
   uint32_t el = now - lastTickMs;
   if (el > 0) { lv_tick_inc(el); lastTickMs = now; }
   lv_timer_handler();
-  updateSplash(); updateClock(); updateBattery(); updateUI();
+  updateSplash(); updateClock(); updateBattery(); updateUI(); updateAutoDim();
+
+  if (now - lastMaintChkMs >= 10000UL) {
+    lastMaintChkMs = now;
+    lv_mem_monitor_t lvMon;
+    lv_mem_monitor(&lvMon);
+    if (lvMon.free_size < 2048) {
+      if (lvLowHeapSinceMs == 0) lvLowHeapSinceMs = now;
+      else if (now - lvLowHeapSinceMs >= 60000UL) {
+        Serial.println(F("[WDT] LVGL low mem -> restarting"));
+        delay(100);
+        ESP.restart();
+      }
+    } else {
+      lvLowHeapSinceMs = 0;
+    }
+    time_t nowSec = time(nullptr);
+    if (nowSec > 1700000000 && getUptimeSeconds() >= 30ULL * 86400ULL) {
+      struct tm tmInfo; localtime_r(&nowSec, &tmInfo);
+      if (tmInfo.tm_hour == 4 && tmInfo.tm_min == 0 && !isAnyModalOpen() && lastConnState != 2) {
+        Serial.println(F("[MAINT] 30-day scheduled clean reboot"));
+        delay(100);
+        ESP.restart();
+      }
+    }
+  }
   delay(screenAsleep ? 35 : 5);
 }
