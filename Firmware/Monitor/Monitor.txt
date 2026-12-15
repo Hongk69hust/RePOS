@@ -23,7 +23,7 @@
 #include <math.h>
 #include <strings.h>
 #include <esp_task_wdt.h>
-static_assert(sizeof(time_t) >= 8, "Use ESP32 Board Core 3.x (64-bit time_t)!");
+static_assert(sizeof(time_t) >= 8, "Chose ESP32 Board Core 3.x (64-bit time_t)!");
 #define DEBUG_TOUCH 0
 // CONFIGURATION
 const char* WIFI_SSID       = "YOUR_WIFI_SSID"; // Enter your wifi name
@@ -106,6 +106,7 @@ struct FpsGameInfo {
 struct TelemetryData {
   float caseTemp = NAN, cpuTemp = NAN, gpuTemp = NAN, pcPower = NAN;
   bool wifiConnected = false, mcuOnline = false, pcOnline = false;
+  int8_t wifiRssi = -127;
   uint32_t sampleSeq = 0;
   uint32_t pcOnlineSinceMs = 0;
   float lastPcAgeMs = NAN;
@@ -289,6 +290,7 @@ static uint32_t iconLruCounter = 0;
 uint8_t  currentBrightness  = 100;
 uint8_t  actualBacklightPct = 100;
 bool     autoDimmed         = false;
+bool     autoAsleep         = false;
 uint32_t lastTouchActivityMs = 0;
 uint32_t pcOfflineSinceMs    = 0;
 uint32_t accentRgb         = 0x45EB81;
@@ -997,7 +999,11 @@ void networkTask(void* param) {
     } else {
       lowHeapSinceMs = 0;
     }
-    if (xSemaphoreTake(dataMutex, portMAX_DELAY)) { sharedData.wifiConnected = wifiOk; xSemaphoreGive(dataMutex); }
+    if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
+      sharedData.wifiConnected = wifiOk;
+      sharedData.wifiRssi = wifiOk ? (int8_t)constrain((int)WiFi.RSSI(), -127, 0) : -127;
+      xSemaphoreGive(dataMutex);
+    }
     bool doPower = false, doLcd = false, lcdTarget = false, doFetchEv = false, doClearEv = false;
     if (xSemaphoreTake(dataMutex, portMAX_DELAY)) {
       if (sharedData.powerCmdRequested)    { sharedData.powerCmdRequested = false; doPower = true; }
@@ -1169,6 +1175,8 @@ uint32_t lastAlertSeq = 0;
 bool powerSending = false, lcdSending = false, uiLcdKnown = false, uiLcdEnabled = true;
 inline uint32_t nonZeroDeadline(uint32_t t) { return (t == 0) ? 1 : t; }
 int lastConnState = -1;
+int lastWifiLevel = -1;
+int curWifiLevel  = 0;
 int selectedFpsPid = 0, lastChartGamePid = 0;
 uint16_t fpsChartMaxY = 120;
 float fpsChartHist[30];
@@ -1180,7 +1188,7 @@ bool bootDone = false;
 int lastBootStage = -1; int32_t lastBootPct = -1;
 float batFilteredV = NAN, batRefV = NAN;
 const float BAT_LOAD_SAG_100PCT = 0.06f; // Voltage drop at 100% screen brightness (good battery ~0.04, weak battery ~0.08)
-const float BAT_CHG_OFFSET_MAX  = 0.14f; // Initial voltage spike upon plugging in the charger (good battery ~0.10, weak battery ~0.16)
+const float BAT_CHG_OFFSET_MAX  = 0.08f; // Initial voltage spike upon plugging in the charger (good battery ~0.10, weak battery ~0.16)
 volatile bool batResetOnWake    = false;
 uint32_t batRefMs = 0, lastBatSampleMs = 0;
 bool batEstCharging = false;
@@ -1204,12 +1212,13 @@ void sleepScreen() { screenAsleep = true; setBacklightRaw(0); }
 void wakeScreen() {
   screenAsleep = false;
   autoDimmed = false;
+  autoAsleep = false;
   lastTouchActivityMs = millis();
   batResetOnWake = true;
   setBacklightRaw(currentBrightness);
   wakeIgnoreUntilMs = millis() + 280;
   waitTouchRelease  = true;
-  lastClockSec = -1; lastRenderedSeq = 0; lastFpsSeq = 0; lastAlertSeq = 0;
+  lastClockSec = -1; lastRenderedSeq = 0; lastFpsSeq = 0; lastAlertSeq = 0; lastWifiLevel = -1;
 }
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t* buf1 = nullptr;
@@ -1272,6 +1281,7 @@ struct UIHandles {
   lv_obj_t* pageSplash = nullptr; lv_obj_t* bootBar = nullptr; lv_obj_t* bootStatusLbl = nullptr;
   lv_obj_t* iconBox; lv_obj_t* iconParts[5];
   lv_obj_t *batBody, *batNub, *batFill, *batBoltLbl, *batPctLbl, *statusDot, *statusLbl, *clockLbl, *dateLbl;
+  lv_obj_t *wifiBox = nullptr, *wifiParts[4] = {nullptr};
   lv_obj_t *btnTabLive, *liveIconLbl, *btnTabChart, *chartBars[3], *btnTabFps, *padParts[6];
   lv_obj_t *btnPower, *btnPowerLbl, *btnLcd, *bulbParts[3], *bulbRays[5], *btnSleep, *moonCut;
   lv_obj_t *btnBell, *bellImg = nullptr, *bellBadge = nullptr, *bellBadgeLbl = nullptr;
@@ -1425,6 +1435,51 @@ void drawBellIcon(lv_obj_t* parent) {
   lv_obj_set_style_img_recolor(ui.bellImg, COL_MUTED, 0);
   lv_obj_set_style_img_recolor_opa(ui.bellImg, LV_OPA_COVER, 0);
   lv_obj_center(ui.bellImg);
+}
+void drawWifiIcon(lv_obj_t* parent) {
+  ui.wifiParts[0] = lv_obj_create(parent);
+  lv_obj_set_pos(ui.wifiParts[0], 12, 13);
+  lv_obj_set_size(ui.wifiParts[0], 4, 4);
+  lv_obj_set_style_radius(ui.wifiParts[0], LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(ui.wifiParts[0], 0, 0);
+  lv_obj_set_style_bg_opa(ui.wifiParts[0], LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_all(ui.wifiParts[0], 0, 0);
+  lv_obj_clear_flag(ui.wifiParts[0], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+  const int sizes[3] = { 12, 20, 28 };
+  for (int i = 0; i < 3; i++) {
+    int s = sizes[i];
+    lv_obj_t* arc = lv_arc_create(parent);
+    lv_obj_set_pos(arc, 14 - s / 2, 15 - s / 2);
+    lv_obj_set_size(arc, s, s);
+    lv_arc_set_rotation(arc, 0);
+    lv_arc_set_bg_angles(arc, 225, 315);
+    lv_arc_set_angles(arc, 0, 0);
+    lv_obj_remove_style(arc, NULL, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(arc, 0, 0);
+    lv_obj_set_style_pad_all(arc, 0, 0);
+    lv_obj_set_style_arc_width(arc, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(arc, true, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
+    lv_obj_clear_flag(arc, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    ui.wifiParts[i + 1] = arc;
+  }
+}
+void updateWifiVisual(int level, bool force = false) {
+  level = constrain(level, 0, 4);
+  curWifiLevel = level;
+  if (!force && level == lastWifiLevel) return;
+  lastWifiLevel = level;
+  lv_color_t onCol  = themeVal();
+  lv_color_t offCol = subBgColor();
+  if (ui.wifiParts[0]) {
+    lv_obj_set_style_bg_color(ui.wifiParts[0], (level >= 1) ? onCol : offCol, 0);
+  }
+  for (int i = 1; i <= 3; i++) {
+    if (ui.wifiParts[i]) {
+      lv_obj_set_style_arc_color(ui.wifiParts[i], (level >= i + 1) ? onCol : offCol, LV_PART_MAIN);
+    }
+  }
 }
 // SYNCED ALERT DICTIONARY (1..11 = Receiver Web, 100..103 = Monitor Local)
 const char* getErrTitle(uint8_t c) {
@@ -1622,6 +1677,10 @@ void updateBattery() {
   static bool     chgStable = false;
   static uint32_t lastPctStepMs = 0, cvFullSinceMs = 0;
   static bool     snapOnLock = false;
+  static int      prevChgState = -1;
+  static bool     chgStabilizing = false, needLearnOffset = false;
+  static uint32_t chgChangedMs = 0, lastUnpluggedOcvMs = 0;
+  static float    lastUnpluggedOcv = NAN, learnedChgOffset = NAN, learnedChgAtV = NAN;
   if (batResetOnWake) {
     batResetOnWake = false;
     snapOnLock = true;
@@ -1630,6 +1689,8 @@ void updateBattery() {
     batFilteredV = NAN;
     tickDiv = 0;
     cvFullSinceMs = 0;
+    chgStabilizing = false;
+    needLearnOffset = false;
   }
   bool chgNow = false;
   if (CHG_SENSE_PIN >= 0) {
@@ -1642,6 +1703,27 @@ void updateBattery() {
     else if (chgScore <= 1) chgStable = false;
     chgNow = chgStable;
   }
+  if (lastBatPctShown >= 0 && prevChgState != -1 && (int)chgNow != prevChgState) {
+    prevChgState = (int)chgNow;
+    chgChangedMs = now;
+    chgStabilizing = true;
+    batRingCnt = 0;
+    batRingIdx = 0;
+    batFilteredV = NAN;
+    tickDiv = 0;
+    needLearnOffset = chgNow && isfinite(lastUnpluggedOcv) &&
+                      ((uint32_t)(now - lastUnpluggedOcvMs) <= 15000UL);
+    if (bootDone) {
+      lastBatChgShown = (int)chgNow;
+      renderBatteryVisual(lastBatPctShown, chgNow);
+    }
+    return;
+  }
+  if (chgStabilizing) {
+    uint32_t waitMs = chgNow ? 3500UL : 1500UL;
+    if ((uint32_t)(now - chgChangedMs) < waitMs) return;
+    chgStabilizing = false;
+  }
   uint32_t rawSum = 0;
   for (int i = 0; i < 4; i++) rawSum += analogReadMilliVolts(BAT_ADC_PIN);
   uint16_t rawMv = (uint16_t)(rawSum / 4);
@@ -1650,6 +1732,8 @@ void updateBattery() {
     if (badBatCnt < 25) badBatCnt++;
     if (badBatCnt >= 20) {
       batRingCnt = 0; batRingIdx = 0; batFilteredV = NAN; cvFullSinceMs = 0;
+      prevChgState = -1; chgStabilizing = false; needLearnOffset = false;
+      learnedChgOffset = NAN; lastUnpluggedOcv = NAN;
       if (lastBatPctShown != -1) { lastBatPctShown = -1; lastBatChgShown = 0; renderBatteryVisual(-1, false); }
     }
     return;
@@ -1695,11 +1779,25 @@ void updateBattery() {
   }
   float vComp = batFilteredV;
   if (chgNow) {
-    float ratio = constrain((4.20f - batFilteredV) / 0.35f, 0.15f, 1.0f);
-    vComp -= BAT_CHG_OFFSET_MAX * ratio;
+    if (needLearnOffset) {
+      needLearnOffset = false;
+      learnedChgOffset = constrain(batFilteredV - lastUnpluggedOcv, 0.0f, 0.20f);
+      learnedChgAtV    = batFilteredV;
+    }
+    if (isfinite(learnedChgOffset)) {
+      float span = max(0.04f, 4.20f - learnedChgAtV);
+      float taper = constrain((4.20f - batFilteredV) / span, 0.0f, 1.10f);
+      vComp -= learnedChgOffset * taper;
+    } else {
+      float ratio = constrain((4.20f - batFilteredV) / 0.35f, 0.15f, 1.0f);
+      vComp -= BAT_CHG_OFFSET_MAX * ratio;
+    }
   } else {
     vComp += (actualBacklightPct / 100.0f) * BAT_LOAD_SAG_100PCT;
-    cvFullSinceMs = 0;
+    lastUnpluggedOcv   = vComp;
+    lastUnpluggedOcvMs = now;
+    learnedChgOffset   = NAN;
+    cvFullSinceMs      = 0;
   }
   int targetPct = batteryVoltageToPercent(vComp);
   if (chgNow) {
@@ -1713,21 +1811,25 @@ void updateBattery() {
     }
   }
   if (!bootDone) return;
+
+  if (prevChgState == -1) prevChgState = (int)chgNow;
+
   int nextPct = (lastBatPctShown < 0) ? targetPct : lastBatPctShown;
   if (lastBatPctShown < 0 || snapOnLock) {
     nextPct = targetPct;
     snapOnLock = false;
     lastPctStepMs = now;
   } else if (chgNow) {
-    if (targetPct > lastBatPctShown && (now - lastPctStepMs >= 15000)) {
+    if (targetPct > lastBatPctShown && ((uint32_t)(now - lastPctStepMs) >= 15000UL)) {
       nextPct = lastBatPctShown + 1;
       lastPctStepMs = now;
-    } else if (targetPct <= lastBatPctShown - 10 && (now - lastPctStepMs >= 10000)) {
+    } else if ((chgChangedMs == 0 || (uint32_t)(now - chgChangedMs) >= 30000UL) &&
+               targetPct <= lastBatPctShown - 12 && ((uint32_t)(now - lastPctStepMs) >= 10000UL)) {
       nextPct = lastBatPctShown - 1;
       lastPctStepMs = now;
     }
   } else {
-    if (targetPct < lastBatPctShown && (now - lastPctStepMs >= 8000)) {
+    if (targetPct < lastBatPctShown && ((uint32_t)(now - lastPctStepMs) >= 8000UL)) {
       nextPct = lastBatPctShown - 1;
       lastPctStepMs = now;
     }
@@ -1961,6 +2063,7 @@ void applyThemeToUI() {
   lv_obj_set_style_border_color(ui.iconBox, brd, 0);
   for (int i = 0; i < 5; i++) if (ui.iconParts[i]) lv_obj_set_style_border_color(ui.iconParts[i], val, 0);
   updateHeaderTabsVisual();
+  updateWifiVisual(curWifiLevel, true);
   if (powerFeedbackUntil == 0) setPowerBtnVisual(CMD_IDLE);
   if (!lcdSending && lcdFeedbackUntil == 0) setLcdBtnVisual(CMD_IDLE, uiLcdKnown, uiLcdEnabled);
   updateBellBadgeUI(uiSnap.rxErrUnread + uiSnap.monErrUnread);
@@ -2006,7 +2109,12 @@ void onTabClick(lv_event_t* e) {
     if (tab == TAB_FPS) lastFpsSeq = 0;
   }
 }
-void onSleepBtnClick(lv_event_t* e) { if (!screenAsleep) sleepScreen(); }
+void onSleepBtnClick(lv_event_t* e) {
+  if (!screenAsleep) {
+    autoAsleep = false;
+    sleepScreen();
+  }
+}
 void onPowerCancelClick(lv_event_t* e) {
   if (!ui.powerModal) return;
   lv_obj_del_async(ui.powerModal);
@@ -2617,6 +2725,14 @@ void buildUI() {
   ui.batPctLbl = lv_label_create(ui.header);
   lv_label_set_text(ui.batPctLbl, "--%"); lv_obj_set_style_text_font(ui.batPctLbl, FONT_SM, 0);
   lv_obj_set_style_text_color(ui.batPctLbl, COL_MUTED, 0); lv_obj_set_pos(ui.batPctLbl, 335, 8);
+  ui.wifiBox = lv_obj_create(ui.header);
+  lv_obj_set_pos(ui.wifiBox, 371, 5); lv_obj_set_size(ui.wifiBox, 28, 18);
+  lv_obj_set_style_bg_opa(ui.wifiBox, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(ui.wifiBox, 0, 0);
+  lv_obj_set_style_pad_all(ui.wifiBox, 0, 0);
+  lv_obj_clear_flag(ui.wifiBox, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+  drawWifiIcon(ui.wifiBox);
+  updateWifiVisual(0, true);
   ui.statusDot = lv_obj_create(ui.header);
   lv_obj_set_size(ui.statusDot, 7, 7); lv_obj_set_pos(ui.statusDot, 301, 30);
   lv_obj_set_style_radius(ui.statusDot, LV_RADIUS_CIRCLE, 0); lv_obj_set_style_bg_color(ui.statusDot, COL_CRIT_VAL, 0);
@@ -2972,7 +3088,10 @@ void updateUI() {
   bool modalOpen = isAnyModalOpen();
   TelemetryData& snap = uiSnap;
   bool sChg = false, fChg = false, iChg = false, pChg = false, lChg = false, lcChg = false, aChg = false;
+  bool wOk = false; int8_t wRssi = -127;
   if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
+  wOk = sharedData.wifiConnected;
+  wRssi = sharedData.wifiRssi;
   if (sharedData.uiAlertSeq != lastAlertSeq) { aChg = true; lastAlertSeq = sharedData.uiAlertSeq; }
   if (!modalOpen) {
     if (sharedData.sampleSeq   != lastRenderedSeq) { sChg = true;  lastRenderedSeq = sharedData.sampleSeq; }
@@ -2989,6 +3108,20 @@ void updateUI() {
     if (ui.alertModal && ui.alertList) populateAlertModalList();
   }
   if (modalOpen) return;
+  static uint32_t lastWifiUiMs = 0;
+  static bool prevWifiOk = false;
+  if (wOk != prevWifiOk || lastWifiUiMs == 0 || (uint32_t)(now - lastWifiUiMs) >= 1500UL) {
+    prevWifiOk = wOk;
+    lastWifiUiMs = now;
+    int wLvl = 0;
+    if (wOk) {
+      if (wRssi >= -60)      wLvl = 4;
+      else if (wRssi >= -70) wLvl = 3;
+      else if (wRssi >= -80) wLvl = 2;
+      else                   wLvl = 1;
+    }
+    updateWifiVisual(wLvl);
+  }
   if (pChg)  { powerSending = false; setPowerBtnVisual(snap.powerCmdResult); powerFeedbackUntil = nonZeroDeadline(now + 1800); }
   if (lChg)  { uiLcdKnown = snap.lcdKnown; uiLcdEnabled = snap.lcdEnabled; if (!lcdSending && !lcdFeedbackUntil) setLcdBtnVisual(CMD_IDLE, uiLcdKnown, uiLcdEnabled); }
   if (lcChg) {
@@ -3037,6 +3170,8 @@ void updateUI() {
   }
 }
 void setup() {
+  pinMode(BACKLIGHT_PIN, OUTPUT);
+  digitalWrite(BACKLIGHT_PIN, LOW);
   Serial.begin(115200);
   analogReadResolution(12);
   if (BAT_ADC_PIN >= 0)   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
@@ -3062,8 +3197,11 @@ void setup() {
 #else
   ledcSetup(0, 5000, 8); ledcAttachPin(BACKLIGHT_PIN, 0);
 #endif
-  applyBacklightPwm(currentBrightness);
-  lcd.init(); lcd.setRotation(1); lv_init();
+  setBacklightRaw(0);
+  lcd.init();
+  lcd.setRotation(1);
+  lcd.fillScreen(0x0000);
+  lv_init();
   size_t bufPixels = 480 * 20;
   buf1 = (lv_color_t*)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_DMA);
   buf2 = (lv_color_t*)heap_caps_malloc(bufPixels * sizeof(lv_color_t), MALLOC_CAP_DMA);
@@ -3091,6 +3229,12 @@ void setup() {
   lv_indev_drv_register(&indev_drv);
   bootStartMs = millis();
   buildUI();
+  lv_refr_now(NULL);
+  for (int b = 0; b <= (int)currentBrightness; b += 5) {
+    setBacklightRaw((uint8_t)b);
+    delay(8);
+  }
+  setBacklightRaw(currentBrightness);
   dataMutex = xSemaphoreCreateMutex();
   prefsMutex = xSemaphoreCreateMutex();
   lastTouchActivityMs = millis();
@@ -3118,8 +3262,20 @@ void setup() {
   xTaskCreatePinnedToCore(networkTask, "NetTask", 10240, NULL, 1, NULL, 0);
 }
 void updateAutoDim() {
-  if (screenAsleep || !bootDone || isAnyModalOpen()) return;
+  if (!bootDone || isAnyModalOpen()) return;
   uint32_t now = millis();
+  if (screenAsleep) {
+    if (autoAsleep && dataMutex && xSemaphoreTake(dataMutex, 0) == pdTRUE) {
+      bool pcUp = (sharedData.mcuOnline && sharedData.pcOnline);
+      xSemaphoreGive(dataMutex);
+      if (pcUp) {
+        wakeScreen();
+        pcOfflineSinceMs = now;
+      }
+    }
+    return;
+  }
+
   if ((uint32_t)(now - lastTouchActivityMs) >= 300000UL) {
     lastTouchActivityMs = now - 300000UL;
   }
@@ -3136,16 +3292,10 @@ void updateAutoDim() {
   }
   if (((uint32_t)(now - lastTouchActivityMs) < 300000UL) ||
       ((uint32_t)(now - pcOfflineSinceMs) < 300000UL)) {
-    if (autoDimmed) {
-      autoDimmed = false;
-      setBacklightRaw(currentBrightness);
-    }
     return;
   }
-  if (!autoDimmed && currentBrightness > 15) {
-    autoDimmed = true;
-    setBacklightRaw(15);
-  }
+  autoAsleep = true;
+  sleepScreen();
 }
 void loop() {
   esp_task_wdt_reset();
@@ -3153,7 +3303,7 @@ void loop() {
     delay(10);
     return;
   }
-  static uint32_t lastTickMs = 0, lastMaintChkMs = 0, lvLowHeapSinceMs = 0;
+  static uint32_t lastTickMs = 0, lastMaintChkMs = 0;
   uint32_t now = millis();
   if (lastTickMs == 0) lastTickMs = now;
   uint32_t el = now - lastTickMs;
@@ -3163,18 +3313,6 @@ void loop() {
 
   if (now - lastMaintChkMs >= 10000UL) {
     lastMaintChkMs = now;
-    lv_mem_monitor_t lvMon;
-    lv_mem_monitor(&lvMon);
-    if (lvMon.free_size < 2048) {
-      if (lvLowHeapSinceMs == 0) lvLowHeapSinceMs = now;
-      else if (now - lvLowHeapSinceMs >= 60000UL) {
-        Serial.println(F("[WDT] LVGL low mem -> restarting"));
-        delay(100);
-        ESP.restart();
-      }
-    } else {
-      lvLowHeapSinceMs = 0;
-    }
     time_t nowSec = time(nullptr);
     if (nowSec > 1700000000 && getUptimeSeconds() >= 30ULL * 86400ULL) {
       struct tm tmInfo; localtime_r(&nowSec, &tmInfo);
